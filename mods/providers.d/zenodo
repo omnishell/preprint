@@ -16,11 +16,67 @@ __zenodo__() {
         fi
     }
 
+    __preprint_zenodo_token() {
+        printf '%s' "${ZENODO_TOKEN:-${ZENODO_API_KEY:-$(__preprint_get_conf zenodo token)}}"
+    }
+
+    # Zenodo enforces a page-size limit of 25 for anonymous requests and 100
+    # for authenticated requests. Sending a larger value results in HTTP 400.
+    __preprint_zenodo_page_limit() {
+        if [[ -n "${1:-}" ]]; then
+            echo "100"
+        else
+            echo "25"
+        fi
+    }
+
+    __preprint_zenodo_user_agent() {
+        echo "omni-preprint/1.0 (+https://github.com/omnishell/preprint)"
+    }
+
+    # Performs a Zenodo API request and stores the response in
+    # PREPRINT_ZENODO_BODY / PREPRINT_ZENODO_HTTP_CODE. This keeps the bearer
+    # token out of URLs and command output while allowing every endpoint to
+    # authenticate consistently.
+    __preprint_zenodo_request() {
+        local method="$1" url="$2" body="${3:-}" ctype="${4:-}"
+        local token
+        token="$(__preprint_zenodo_token)"
+        local -a args=(-sS -X "$method" -A "$(__preprint_zenodo_user_agent)" \
+            -H "Accept: application/json" -w $'\n%{http_code}')
+        [[ -n "$token" ]] && args+=(-H "Authorization: Bearer ${token}")
+        [[ -n "$ctype" ]] && args+=(-H "Content-Type: ${ctype}")
+        [[ -n "$body" ]] && args+=(--data-binary "$body")
+
+        local resp
+        if ! resp=$(curl "${args[@]}" "$url" 2>&1); then
+            PREPRINT_ZENODO_HTTP_CODE="000"
+            PREPRINT_ZENODO_BODY="$resp"
+            return 1
+        fi
+        PREPRINT_ZENODO_HTTP_CODE="${resp##*$'\n'}"
+        PREPRINT_ZENODO_BODY="${resp%$'\n'*}"
+        return 0
+    }
+
+    __preprint_zenodo_fail() {
+        local context="$1" code="${2:-$PREPRINT_ZENODO_HTTP_CODE}"
+        local body="${3:-$PREPRINT_ZENODO_BODY}" msg
+        msg="$(__preprint_parse_zenodo_json "error" <<< "$body" 2>/dev/null)"
+        [[ -z "$msg" ]] && msg="Zenodo API request failed."
+        __log "${context} (HTTP ${code}): ${msg}" -t error -l preprint
+        if [[ "$code" == "401" || "$code" == "403" ]]; then
+            __log "Verify the Zenodo API token and its scopes (deposit:write and deposit:actions)." -t info -l preprint
+        fi
+        return 1
+    }
+
     __preprint_parse_zenodo_json() {
         local mode="${1:-list}"
         LC_ALL=C awk -v mode="$mode" '
             function unesc(s) {
                 gsub(/\\"/, "\"", s); gsub(/\\\\/, "\\", s); gsub(/\\n/, " ", s)
+                gsub(/\\r/, " ", s); gsub(/\\t/, " ", s)
                 return s
             }
             function get_str(chunk, key,    pat, s) {
@@ -63,6 +119,17 @@ __zenodo__() {
             }
             { raw = raw $0 "\n" }
             END {
+                if (mode == "error") {
+                    msg = get_str(raw, "message")
+                    if (msg == "" && match(raw, /"messages"[ \t]*:[ \t]*\[[^]]*\]/)) {
+                        s = substr(raw, RSTART, RLENGTH)
+                        if (match(s, /"[^"]+"/)) {
+                            msg = substr(s, RSTART + 1, RLENGTH - 2)
+                        }
+                    }
+                    print msg
+                    exit 0
+                }
                 if (mode == "create") {
                     id = get_num(raw, "id")
                     bucket = get_str(raw, "bucket")
@@ -86,7 +153,10 @@ __zenodo__() {
                     doi = get_str(raw, "doi"); if (doi == "") doi = "N/A"
                     title = get_str(raw, "title"); if (title == "") title = "Untitled"
                     pub = get_str(raw, "publication_date"); if (pub == "") pub = "N/A"
-                    html = get_str(raw, "html"); if (html == "") html = "N/A"
+                    html = get_str(raw, "html")
+                    if (html == "") html = get_str(raw, "self_html")
+                    if (html == "") html = get_str(raw, "doi_url")
+                    if (html == "") html = "N/A"
                     desc = get_str(raw, "description")
                     creators = get_creators(raw)
                     st = (is_draft(raw) ? "DRAFT" : "PUBLISHED")
@@ -98,6 +168,7 @@ __zenodo__() {
                 for (i = 2; i <= n; i++) {
                     c = "\"created\":" recs[i]
                     id = get_num(c, "id")
+                    if (id == "") continue
                     title = get_str(c, "title"); if (title == "") title = "Untitled"
                     pub = substr(get_str(c, "publication_date"), 1, 10)
                     if (pub == "") pub = substr(get_str(c, "created"), 1, 10)
@@ -111,85 +182,174 @@ __zenodo__() {
         '
     }
 
-    __preprint_provider_zenodo_download() {
-        local id="$1" out_path="${2:-}"
-        local base_url token auth_header=()
-        base_url="$(__preprint_zenodo_base_url)"
-        token="${ZENODO_TOKEN:-$(__preprint_get_conf zenodo token)}"
-        [[ -n "$token" ]] && auth_header=(-H "Authorization: Bearer $token")
-
-        local json pdf_url
-        json=$(curl -sSL "${auth_header[@]}" "${base_url}/records/${id}" 2>/dev/null)
-        pdf_url=$(LC_ALL=C awk '
+    # Extracts the best downloadable PDF URL from a record/deposition payload.
+    __preprint_zenodo_pdf_url() {
+        LC_ALL=C awk '
             { raw = raw $0 "\n" }
             END {
                 s = raw
-                while (match(s, /"https?:\/\/[^"]+\.pdf(\/content)?"/)) {
-                    u = substr(s, RSTART + 1, RLENGTH - 2)
+                if (match(s, /"https?:\/\/[^"]+\/files\/[^"]+\.pdf[^"]*"/)) {
+                    print substr(s, RSTART + 1, RLENGTH - 2); exit
+                }
+                if (match(s, /"https?:\/\/[^"]+\/files\/[^"]+\/content"/)) {
+                    print substr(s, RSTART + 1, RLENGTH - 2); exit
+                }
+                if (match(s, /"https?:\/\/[^"]+\.pdf(\/content)?"/)) {
+                    print substr(s, RSTART + 1, RLENGTH - 2); exit
+                }
+                if (match(s, /"download"[ \t]*:[ \t]*"https?:\/\/[^"]+\/files\/[^"]+"/)) {
+                    u = substr(s, RSTART, RLENGTH)
+                    sub(/^"download"[ \t]*:[ \t]*"/, "", u); sub(/"$/, "", u)
                     print u; exit
                 }
-                s = raw
-                while (match(s, /"self"[ \t]*:[ \t]*"https?:\/\/[^"]+\/files\/[^"]+"/)) {
+                if (match(s, /"self"[ \t]*:[ \t]*"https?:\/\/[^"]+\/files\/[^"]+"/)) {
                     u = substr(s, RSTART, RLENGTH)
                     sub(/^"self"[ \t]*:[ \t]*"/, "", u); sub(/"$/, "", u)
                     print u; exit
                 }
             }
-        ' <<< "$json")
+        ' <<< "$1"
+    }
 
+    __preprint_provider_zenodo_download() {
+        local id="${1#zenodo:}" out_path="${2:-}"
+        local base_url token
+        base_url="$(__preprint_zenodo_base_url)"
+        token="$(__preprint_zenodo_token)"
+        [[ -z "$id" ]] && { __log "Zenodo record ID required." -t error -l preprint; return 1; }
+
+        local body="" status=""
+        if [[ -n "$token" ]]; then
+            __preprint_zenodo_request GET "${base_url}/deposit/depositions/${id}"
+            if [[ "$PREPRINT_ZENODO_HTTP_CODE" == 2* ]]; then
+                status=$(__preprint_parse_zenodo_json "check_status" <<< "$PREPRINT_ZENODO_BODY")
+                # Published deposition payloads can expose draft-only file
+                # links; use the Records API for those instead.
+                [[ "$status" != "published" ]] && body="$PREPRINT_ZENODO_BODY"
+            fi
+        fi
+        if [[ -z "$body" ]]; then
+            __preprint_zenodo_request GET "${base_url}/records/${id}"
+            if [[ "$PREPRINT_ZENODO_HTTP_CODE" == 2* ]]; then
+                body="$PREPRINT_ZENODO_BODY"
+            else
+                __preprint_zenodo_fail "Unable to fetch Zenodo record '$id'"
+                return 1
+            fi
+        fi
+
+        local pdf_url
+        pdf_url="$(__preprint_zenodo_pdf_url "$body")"
+        [[ "$pdf_url" == *"/draft/files/"* ]] && pdf_url="${pdf_url/\/draft\/files\//\/files\/}"
         if [[ -z "$pdf_url" ]]; then
             __log "Could not resolve a direct PDF URL for '$id' in zenodo." -t error -l preprint
             return 1
         fi
-        __preprint_save_pdf_stream "$pdf_url" "zenodo_${id}.pdf" "$out_path"
+        __preprint_save_pdf_stream "$pdf_url" "zenodo_${id}.pdf" "$out_path" "" "$token"
     }
 
     __preprint_provider_zenodo_list() {
         local max="${1:-0}" sort_by="${2:-time}" reverse="${3:-0}"
-        local size=$(( max > 0 ? max : 1000 ))
-        local token base_url
-        token="${ZENODO_TOKEN:-$(__preprint_get_conf zenodo token)}"
+        local token base_url page_limit per_page page=1 total=0 chunk count all=""
+        token="$(__preprint_zenodo_token)"
         base_url="$(__preprint_zenodo_base_url)"
         if [[ -z "$token" ]]; then
-            __log "Zenodo token required to list profile depositions. Run: preprint database set -d zenodo --token <TOKEN>" -t error -l preprint
+            __log "Zenodo token required to list profile depositions. Run: preprint db set zenodo --token <TOKEN>" -t error -l preprint
             return 1
         fi
-        curl -sSL -H "Authorization: Bearer $token" "${base_url}/deposit/depositions?size=${size}" | __preprint_parse_zenodo_json "list" || echo "No records found."
+
+        page_limit="$(__preprint_zenodo_page_limit "$token")"
+        per_page="$page_limit"
+        (( max > 0 && max < per_page )) && per_page="$max"
+
+        local sort_param="mostrecent"
+        [[ "$sort_by" == "time" && $reverse -eq 1 ]] && sort_param="-mostrecent"
+
+        # The Deposits API caps results at 100 per page, so page through it
+        # instead of requesting an invalid oversized page.
+        while (( page <= 100 )); do
+            __preprint_zenodo_request GET "${base_url}/deposit/depositions?size=${per_page}&page=${page}&sort=${sort_param}"
+            if [[ "$PREPRINT_ZENODO_HTTP_CODE" != 2* ]]; then
+                __preprint_zenodo_fail "Unable to list Zenodo depositions"
+                return 1
+            fi
+
+            chunk="$(__preprint_parse_zenodo_json "list" <<< "$PREPRINT_ZENODO_BODY")" || chunk=""
+            [[ -z "$chunk" ]] && break
+
+            count=$(printf '%s\n' "$chunk" | LC_ALL=C awk 'END { print NR }')
+            all+="${all:+$'\n'}${chunk}"
+            total=$(( total + count ))
+            (( max > 0 && total >= max )) && break
+            (( count < per_page )) && break
+            (( page++ ))
+        done
+
+        if [[ -z "$all" ]]; then
+            echo "No records found."
+        elif (( max > 0 )); then
+            printf '%s\n' "$all" | LC_ALL=C awk -v max="$max" 'NR <= max'
+        else
+            printf '%s\n' "$all"
+        fi
     }
 
     __preprint_provider_zenodo_get() {
-        local id="$1"
-        local base_url token auth_header=()
+        local id="${1#zenodo:}"
+        local base_url token
         base_url="$(__preprint_zenodo_base_url)"
-        token="${ZENODO_TOKEN:-$(__preprint_get_conf zenodo token)}"
-        [[ -n "$token" ]] && auth_header=(-H "Authorization: Bearer $token")
-        local resp
-        resp=$(curl -sSL "${auth_header[@]}" "${base_url}/deposit/depositions/${id}" 2>/dev/null)
-        if [[ -z "$resp" || "$resp" == *"\"status\": 40"* ]]; then
-            resp=$(curl -sSL "${auth_header[@]}" "${base_url}/records/${id}" 2>/dev/null)
+        token="$(__preprint_zenodo_token)"
+        [[ -z "$id" ]] && { __log "Zenodo record ID required." -t error -l preprint; return 1; }
+
+        # Drafts are only available through the Deposits API; published records
+        # are available through the public Records API.
+        if [[ -n "$token" ]]; then
+            __preprint_zenodo_request GET "${base_url}/deposit/depositions/${id}"
+            if [[ "$PREPRINT_ZENODO_HTTP_CODE" == 2* ]]; then
+                __preprint_parse_zenodo_json "detailed" <<< "$PREPRINT_ZENODO_BODY"
+                return $?
+            fi
         fi
-        __preprint_parse_zenodo_json "detailed" <<< "$resp"
+
+        __preprint_zenodo_request GET "${base_url}/records/${id}"
+        if [[ "$PREPRINT_ZENODO_HTTP_CODE" == 2* ]]; then
+            __preprint_parse_zenodo_json "detailed" <<< "$PREPRINT_ZENODO_BODY"
+            return $?
+        fi
+
+        __preprint_zenodo_fail "Unable to fetch Zenodo record '$id'"
+        return 1
     }
 
     __preprint_provider_zenodo_search() {
         local term="$1" page_size="${2:-25}" page="${3:-1}" sort_by="${4:-time}" reverse="${5:-0}"
         local base_url token enc_term zenodo_sort="mostrecent"
         base_url="$(__preprint_zenodo_base_url)"
-        token="${ZENODO_TOKEN:-$(__preprint_get_conf zenodo token)}"
+        token="$(__preprint_zenodo_token)"
         enc_term=$(__preprint_urlencode "$term")
 
-        # Zenodo anonymous API strictly rejects size > 25 with HTTP 400
-        if [[ -z "$token" ]] && (( page_size > 25 )); then
-            page_size=25
-        fi
-        local auth_header=()
-        [[ -n "$token" ]] && auth_header=(-H "Authorization: Bearer $token")
+        local page_limit
+        page_limit="$(__preprint_zenodo_page_limit "$token")"
+        (( page_size <= 0 )) && page_size=25
+        (( page_size > page_limit )) && page_size="$page_limit"
+        (( page < 1 )) && page=1
 
         if [[ "$sort_by" == "time" && $reverse -eq 1 ]]; then
             zenodo_sort="-mostrecent"
         fi
-        curl -sSL "${auth_header[@]}" "${base_url}/records?q=${enc_term}&sort=${zenodo_sort}&size=${page_size}&page=${page}" | __preprint_parse_zenodo_json "search" || echo "No records found."
-    }   
+        __preprint_zenodo_request GET "${base_url}/records?q=${enc_term}&sort=${zenodo_sort}&size=${page_size}&page=${page}"
+        if [[ "$PREPRINT_ZENODO_HTTP_CODE" != 2* ]]; then
+            __preprint_zenodo_fail "Unable to search Zenodo records"
+            return 1
+        fi
+
+        local results
+        if results="$(__preprint_parse_zenodo_json "search" <<< "$PREPRINT_ZENODO_BODY")" && [[ -n "$results" ]]; then
+            printf '%s\n' "$results"
+        else
+            echo "No records found."
+        fi
+    }
 
     # Stages a new draft deposition on Zenodo
     __preprint_provider_zenodo_send() {
@@ -198,10 +358,10 @@ __zenodo__() {
         local doi="$PREPRINT_SEND_DOI" pub_date="$PREPRINT_SEND_DATE"
 
         local token base_url
-        token="${ZENODO_TOKEN:-$(__preprint_get_conf zenodo token)}"
+        token="$(__preprint_zenodo_token)"
         base_url="$(__preprint_zenodo_base_url)"
         if [[ -z "$token" ]]; then
-            __log "Zenodo token missing. Run: preprint database set -d zenodo --token <TOKEN>" -t error -l preprint
+            __log "Zenodo token missing. Run: preprint db set zenodo --token <TOKEN>" -t error -l preprint
             return 1
         fi
 
@@ -214,11 +374,13 @@ __zenodo__() {
         if __preprint_is_raw_payload_meta "$meta"; then
             meta_payload=$(<"$meta")
         else
-            local esc_title esc_desc esc_doi creators_json=""
+            local esc_title esc_desc esc_doi esc_date creators_json=""
             esc_title=$(__preprint_json_escape "$title")
             esc_desc=$(__preprint_json_escape "$abstract")
             esc_doi=$(__preprint_json_escape "$doi")
+            esc_date=$(__preprint_json_escape "$pub_date")
 
+            local saved_ifs="$IFS"
             local IFS=';' a
             for a in $author; do
                 a="${a#"${a%%[![:space:]]*}"}"
@@ -226,38 +388,58 @@ __zenodo__() {
                 [[ -z "$a" ]] && continue
                 creators_json+="${creators_json:+,}{\"name\":\"$(__preprint_json_escape "$a")\"}"
             done
+            IFS="$saved_ifs"
 
-            local doi_field=""
+            local doi_field="" date_field=""
             [[ -n "$esc_doi" ]] && doi_field=",\"doi\":\"${esc_doi}\""
-            meta_payload="{\"metadata\":{\"title\":\"${esc_title}\",\"upload_type\":\"publication\",\"publication_type\":\"preprint\",\"description\":\"${esc_desc}\",\"creators\":[${creators_json}]${doi_field}}}"
+            [[ -n "$esc_date" ]] && date_field=",\"publication_date\":\"${esc_date}\""
+            meta_payload="{\"metadata\":{\"title\":\"${esc_title}\",\"upload_type\":\"publication\",\"publication_type\":\"preprint\",\"description\":\"${esc_desc}\",\"creators\":[${creators_json}]${doi_field}${date_field}}}"
         fi
 
         __log "Creating Zenodo draft deposition..." -t info -l preprint
-        local create_resp dep_id bucket_url
-        create_resp=$(curl -sSL -X POST "${base_url}/deposit/depositions" \
-            -H "Authorization: Bearer $token" \
-            -H "Content-Type: application/json" \
-            -d "$meta_payload")
+        __preprint_zenodo_request POST "${base_url}/deposit/depositions" "$meta_payload" "application/json"
+        if [[ "$PREPRINT_ZENODO_HTTP_CODE" != 2* ]]; then
+            __preprint_zenodo_fail "Failed to create Zenodo deposition"
+            return 1
+        fi
 
+        local create_resp="$PREPRINT_ZENODO_BODY" dep_id bucket_url
         read -r dep_id bucket_url < <(__preprint_parse_zenodo_json "create" <<< "$create_resp") || {
             __log "Failed to create Zenodo deposition." -t error -l preprint
             echo "$create_resp" >&2
             return 1
         }
 
-        __log "Uploading file '$(basename "$file")' to Zenodo draft bucket (ID: $dep_id)..." -t info -l preprint
+        local filename enc_filename
+        filename="$(basename "$file")"
+        enc_filename="$(__preprint_urlencode "$filename")"
+        __log "Uploading file '${filename}' to Zenodo draft bucket (ID: ${dep_id})..." -t info -l preprint
+
+        local upload_resp upload_code
         if [[ -n "$bucket_url" ]]; then
-            curl -sSL -X PUT "${bucket_url}/$(basename "$file")" \
-                -H "Authorization: Bearer $token" \
-                --upload-file "$file" >/dev/null
+            [[ "$bucket_url" == /* ]] && bucket_url="${base_url%/api}${bucket_url}"
+            upload_resp=$(curl -sS -X PUT -A "$(__preprint_zenodo_user_agent)" \
+                -H "Authorization: Bearer ${token}" \
+                --upload-file "$file" \
+                -w $'\n%{http_code}' "${bucket_url%/}/${enc_filename}" 2>&1)
+            upload_code="${upload_resp##*$'\n'}"
         else
-            curl -sSL -X POST "${base_url}/deposit/depositions/${dep_id}/files" \
-                -H "Authorization: Bearer $token" \
-                -F "name=$(basename "$file")" \
-                -F "file=@${file}" >/dev/null
+            upload_resp=$(curl -sS -X POST -A "$(__preprint_zenodo_user_agent)" \
+                -H "Authorization: Bearer ${token}" \
+                -F "name=${filename}" \
+                -F "file=@${file}" \
+                -w $'\n%{http_code}' "${base_url}/deposit/depositions/${dep_id}/files" 2>&1)
+            upload_code="${upload_resp##*$'\n'}"
         fi
 
+        if [[ "$upload_code" != 2* ]]; then
+            __preprint_zenodo_fail "Failed to upload file to Zenodo draft '$dep_id'" "$upload_code" "${upload_resp%$'\n'*}"
+            return 1
+        fi
+
+        PREPRINT_LAST_DRAFT_ID="$dep_id"
         __preprint_draft_save "zenodo" "$dep_id" "$pub_date" "$title" "${author//;/, }" "-" "-"
+        __preprint_cache_clear "zenodo"
         __log "Zenodo draft staged! ID: $dep_id (Run 'preprint publish $dep_id -d zenodo' to publish)" -t success -l preprint
     }
 
@@ -267,52 +449,52 @@ __zenodo__() {
         [[ -z "$dep_id" ]] && { __log "Deposition ID required: preprint publish <id> -d zenodo" -t error -l preprint; return 1; }
 
         local token base_url
-        token="${ZENODO_TOKEN:-$(__preprint_get_conf zenodo token)}"
+        token="$(__preprint_zenodo_token)"
         base_url="$(__preprint_zenodo_base_url)"
         if [[ -z "$token" ]]; then
             __log "Zenodo token missing." -t error -l preprint
             return 1
         fi
 
-        local dep_json status
-        dep_json=$(curl -sSL -H "Authorization: Bearer $token" "${base_url}/deposit/depositions/${dep_id}" 2>/dev/null)
-        status=$(__preprint_parse_zenodo_json "check_status" <<< "$dep_json")
+        __preprint_zenodo_request GET "${base_url}/deposit/depositions/${dep_id}"
+        if [[ "$PREPRINT_ZENODO_HTTP_CODE" != 2* ]]; then
+            __preprint_zenodo_fail "Unable to inspect Zenodo deposition '$dep_id'"
+            return 1
+        fi
+
+        local status
+        status=$(__preprint_parse_zenodo_json "check_status" <<< "$PREPRINT_ZENODO_BODY")
         if [[ "$status" == "published" ]]; then
             __log "Zenodo deposition '$dep_id' is already published." -t error -l preprint
             return 1
         fi
 
         __log "Publishing Zenodo draft deposition '$dep_id'..." -t info -l preprint
-        local resp http_code
-        resp=$(curl -sS -w "\n%{http_code}" -X POST "${base_url}/deposit/depositions/${dep_id}/actions/publish" \
-            -H "Authorization: Bearer $token" 2>&1)
-        http_code="${resp##*$'\n'}"
-        if [[ "$http_code" =~ ^20[012]$ ]]; then
+        __preprint_zenodo_request POST "${base_url}/deposit/depositions/${dep_id}/actions/publish"
+        if [[ "$PREPRINT_ZENODO_HTTP_CODE" == 2* ]]; then
             __log "Zenodo record '$dep_id' published!" -t success -l preprint
             return 0
-        else
-            __log "Failed to publish Zenodo draft '$dep_id' (HTTP $http_code)." -t error -l preprint
-            echo "${resp%$'\n'*}" >&2
-            return 1
         fi
+
+        __preprint_zenodo_fail "Failed to publish Zenodo draft '$dep_id'"
+        return 1
     }
 
     __preprint_provider_zenodo_rm() {
         local id="$1"
         local token base_url
-        token="${ZENODO_TOKEN:-$(__preprint_get_conf zenodo token)}"
+        token="$(__preprint_zenodo_token)"
         base_url="$(__preprint_zenodo_base_url)"
         if [[ -z "$token" || -z "$id" ]]; then
             __log "Zenodo token and deposition ID required." -t error -l preprint
             return 1
         fi
-        local resp http_code
-        resp=$(curl -sS -w "\n%{http_code}" -X DELETE -H "Authorization: Bearer $token" "${base_url}/deposit/depositions/${id}" 2>&1)
-        http_code="${resp##*$'\n'}"
-        if [[ "$http_code" =~ ^20[04]$ ]]; then
+
+        __preprint_zenodo_request DELETE "${base_url}/deposit/depositions/${id}"
+        if [[ "$PREPRINT_ZENODO_HTTP_CODE" == "200" || "$PREPRINT_ZENODO_HTTP_CODE" == "202" || "$PREPRINT_ZENODO_HTTP_CODE" == "204" ]]; then
             __log "Removed Zenodo deposition '$id'." -t success -l preprint
         else
-            __log "Failed to remove Zenodo deposition '$id' (HTTP $http_code)." -t error -l preprint
+            __preprint_zenodo_fail "Failed to remove Zenodo deposition '$id'"
             return 1
         fi
     }

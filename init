@@ -45,7 +45,7 @@ DATABASE SET OPTIONS ('preprint db set'):
     -d, --database <prov>   Target provider (${dbs_csv})
     --profile <id>          Profile ID (Author ID, idHAL, ORCID iD, Scholar ID, OpenAlex ID, DBLP PID)
     --orcid <id>            ORCID iD (e.g., 0000-0003-3717-6774)
-    --token <token>         API Token / OAuth Bearer token / API Key
+    --token <token>         API Token / OAuth Bearer token / API Key (alias: --api-key)
     --user <user>           Account username/email
     --pass <pass>           Account password
     --sandbox               Use sandbox/preprod API endpoints
@@ -219,7 +219,7 @@ EOF
                 case "$sub" in
                     set|edit)
                         if [[ "$cur" == -* ]]; then
-                            COMPREPLY=( $(compgen -W "-d --database --profile --orcid --token --user --pass --sandbox --no-sandbox" -- "$cur") )
+                            COMPREPLY=( $(compgen -W "-d --database --profile --orcid --token --api-key --user --pass --sandbox --no-sandbox" -- "$cur") )
                         elif [[ $COMP_CWORD -eq 3 ]]; then
                             COMPREPLY=( $(compgen -W "$dbs" -- "$cur") )
                         fi

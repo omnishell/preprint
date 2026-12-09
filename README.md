@@ -64,8 +64,10 @@ preprint db ls
 # Configure arXiv profile / SWORD credentials
 preprint database set arxiv --profile <author_id> [--orcid <orcid_id>] [--user <user>] [--pass <pass>]
 
-# Configure Zenodo access token and sandbox mode
+# Configure Zenodo access token / API key and sandbox mode
 preprint database set zenodo --token <zenodo_access_token> [--sandbox|--no-sandbox]
+# --api-key is accepted as an alias for --token
+preprint database set zenodo --api-key <zenodo_api_key>
 
 # Configure HAL author ID (idHal) and credentials
 preprint database set hal --profile <idhal_or_name> [--orcid <orcid_id>] [--user <user>] [--pass <pass>]
@@ -82,7 +84,7 @@ preprint database rm <arxiv|zenodo|hal|orcid>
 You can also supply credentials via environment variables:
 
 - **arXiv**: `ARXIV_PROFILE`, `ARXIV_ORCID`, `ARXIV_USER`, `ARXIV_PASS`, `ARXIV_TOKEN`
-- **Zenodo**: `ZENODO_TOKEN`, `ZENODO_SANDBOX=1`
+- **Zenodo**: `ZENODO_TOKEN` (or `ZENODO_API_KEY`), `ZENODO_SANDBOX=1`
 - **HAL**: `HAL_PROFILE`, `HAL_ORCID`, `HAL_USER`, `HAL_PASS`, `HAL_TOKEN`
 - **ORCID**: `ORCID_ID` (or `ORCID_PROFILE`), `ORCID_TOKEN`, `ORCID_SANDBOX=1`
 

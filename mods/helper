@@ -376,6 +376,7 @@ EOF
         if [[ -n "${!env_p:-}" || -n "${!env_o:-}" || -n "${!env_t:-}" || -n "${!env_u:-}" ]]; then
             return 0
         fi
+        [[ "$db" == "zenodo" && -n "${ZENODO_API_KEY:-}" ]] && return 0
         [[ "$db" == "orcid" && -n "${ORCID_ID:-}" ]] && return 0
 
         return 1
@@ -709,7 +710,7 @@ EOF
     # PDF DOWNLOAD HELPERS
     # =========================================================================
     __preprint_save_pdf_stream() {
-        local pdf_url="$1" default_name="$2" out_path="${3:-}" fallback_url="${4:-}"
+        local pdf_url="$1" default_name="$2" out_path="${3:-}" fallback_url="${4:-}" auth_token="${5:-}"
         [[ -z "$pdf_url" || "$pdf_url" == "-" || "$pdf_url" == "N/A" ]] && return 1
 
         local dest="$default_name"
@@ -727,7 +728,9 @@ EOF
 
         __log "Downloading PDF from $pdf_url -> $dest ..." -t info -l preprint
         local ua="Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
-        if curl -fL -A "$ua" -H "Accept: application/pdf,*/*" --progress-bar "$pdf_url" -o "$dest" && [[ -s "$dest" ]] && head -c 1024 "$dest" | grep -q "%PDF-"; then
+        local -a auth_args=()
+        [[ -n "$auth_token" ]] && auth_args=(-H "Authorization: Bearer ${auth_token}")
+        if curl -fL -A "$ua" -H "Accept: application/pdf,*/*" "${auth_args[@]}" --progress-bar "$pdf_url" -o "$dest" && [[ -s "$dest" ]] && head -c 1024 "$dest" | grep -q "%PDF-"; then
             __log "Saved PDF to '$dest'." -t success -l preprint
             return 0
         elif [[ -n "$fallback_url" && "$fallback_url" != "-" ]] && curl -fL -A "$ua" -H "Accept: application/pdf,*/*" --progress-bar "$fallback_url" -o "$dest" && [[ -s "$dest" ]] && head -c 1024 "$dest" | grep -q "%PDF-"; then
@@ -897,7 +900,7 @@ EOF
         set -- "${rem_args[@]}"
 
         if [[ -z "$raw_db" ]]; then
-            __log "Usage: preprint db set <provider> [--profile <id>] [--orcid <id>] [--token <tok>] [--user <u>] [--pass <p>] [--sandbox|--no-sandbox]" -t error -l preprint
+            __log "Usage: preprint db set <provider> [--profile <id>] [--orcid <id>] [--token|--api-key <tok>] [--user <u>] [--pass <p>] [--sandbox|--no-sandbox]" -t error -l preprint
             return 1
         fi
 
@@ -930,7 +933,7 @@ EOF
             echo ""
             [[ "$in_val" == "-" ]] && pass="" || [[ -n "$in_val" ]] && pass="$in_val"
 
-            read -r -s -p "  API Token [$( [[ -n "$token" ]] && echo "***" || echo "-" )]: " in_val </dev/tty
+            read -r -s -p "  API Token / API Key [$( [[ -n "$token" ]] && echo "***" || echo "-" )]: " in_val </dev/tty
             echo ""
             [[ "$in_val" == "-" ]] && token="" || [[ -n "$in_val" ]] && token="$in_val"
 
@@ -941,8 +944,10 @@ EOF
         else
             while [[ $# -gt 0 ]]; do
                 case "$1" in
-                    --token)            token="$2"; shift 2 ;;
-                    --token=*)          token="${1#*=}"; shift ;;
+                    --token|--api-key|--api_key)
+                                        token="$2"; shift 2 ;;
+                    --token=*|--api-key=*|--api_key=*)
+                                        token="${1#*=}"; shift ;;
                     --user)             user="$2"; shift 2 ;;
                     --user=*)           user="${1#*=}"; shift ;;
                     --pass)             pass="$2"; shift 2 ;;
