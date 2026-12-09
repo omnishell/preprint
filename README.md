@@ -203,15 +203,14 @@ preprint download hal-01234567 -d hal
 Upload a manuscript/archive or register a publication metadata record (`send`, `push`, or `publish`):
 
 ```bash
-preprint send [<file>] -d|--database <arxiv|zenodo|hal|orcid> \
+preprint send [<file>|-f|--from <url>] -d|--database <arxiv|zenodo|hal|orcid> \
   [-m|--meta <meta_file>] \
   [-t|--title <title>] \
   [-a|--author "Last, First; Last2, First2"] \
   [-A|--abstract <abstract_text>] \
   [-c|--category <category>] \
   [--doi <doi>] \
-  [--arxiv <arxiv_id>] \
-  [--hal <hal_id>] \
+  [--id <provider:id>] \
   [--url <url>] \
   [--journal <journal_title>] \
   [--type <work_type>] \
@@ -242,6 +241,22 @@ preprint send paper.pdf -d zenodo -m paper.meta
 preprint send -d orcid \
   --title "Optimal Bounds for Distributed Consensus" \
   --type "preprint" \
-  --arxiv "2505.00001" \
+  --id arxiv:2505.00001 \
   --date "2025-05-01"
+
+# Or pass just a publication URL and let `preprint` collect the metadata
+preprint send -d orcid -f https://zenodo.org/records/1234567
+preprint send -d orcid --from https://hal.science/hal-02907902
+preprint send -d orcid https://arxiv.org/abs/2505.00001
 ```
+
+`-f/--from` identifies the source record to resolve; `--url` sets an explicit work URL.
+When only a source URL is supplied, `preprint` resolves metadata for supported sources:
+
+- arXiv URLs (`arxiv.org/abs/...`, `arxiv.org/pdf/...`)
+- Zenodo records and DOI URLs (`zenodo.org/records/...`, `10.5281/zenodo...`)
+- HAL URLs (`hal.science/...`)
+- Hexagon Math URLs (`hexagonmath.org/abs/...`)
+- Other DOI URLs via Crossref
+
+Explicit flags and metadata-file values override resolved values.

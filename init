@@ -65,7 +65,8 @@ PAPER SEND / UPDATE OPTIONS ('preprint paper send' | 'preprint paper update'):
     --keywords <list>       Keywords separated by ';' (auto-extracted from \keywords in .tex)
     --doi <doi>             DOI identifier (e.g., "10.1234/example.2026")
     --id <provider:id>      External identifier (repeatable, e.g., --id arxiv:2611.00001)
-    --url <url>             Work URL
+    -f, --from <url>        Source publication URL (auto-fills missing metadata when supported)
+    --url <url>             Work URL (also auto-fills missing metadata when supported)
     --journal <name>        Journal or host venue title
     --type <type>           Work type (default: "preprint"; e.g., "journal-article")
     --date <YYYY[-MM[-DD]]> Publication date (default: today)
@@ -190,7 +191,7 @@ EOF
         local obj="${COMP_WORDS[1]:-}"
         local sub="${COMP_WORDS[2]:-}"
         local dbs="${PREPRINT_PROVIDERS[*]}"
-        local send_flags="-d --database -p --publish -u --update --comments -m --meta -t --title -a --author -A --abstract -c --category --msc --keywords --doi --id --url --journal --type --date -y --yes"
+        local send_flags="-d --database -p --publish -u --update --comments -m --meta -f --from -t --title -a --author -A --abstract -c --category --msc --keywords --doi --id --url --journal --type --date -y --yes"
 
         if [[ $COMP_CWORD -eq 1 ]]; then
             COMPREPLY=( $(compgen -W "db database paper --help -h" -- "$cur") )

@@ -74,10 +74,46 @@ __zenodo__() {
     __preprint_parse_zenodo_json() {
         local mode="${1:-list}"
         LC_ALL=C awk -v mode="$mode" '
-            function unesc(s) {
-                gsub(/\\"/, "\"", s); gsub(/\\\\/, "\\", s); gsub(/\\n/, " ", s)
-                gsub(/\\r/, " ", s); gsub(/\\t/, " ", s)
-                return s
+            function hexval(h,    i, c, v) {
+                v = 0
+                for (i = 1; i <= length(h); i++) {
+                    c = tolower(substr(h, i, 1))
+                    v = v * 16 + index("0123456789abcdef", c) - 1
+                }
+                return v
+            }
+            function utf8(cp) {
+                if (cp < 128) return sprintf("%c", cp)
+                if (cp < 2048) return sprintf("%c%c", 192 + int(cp / 64), 128 + cp % 64)
+                if (cp < 65536) return sprintf("%c%c%c", 224 + int(cp / 4096), 128 + int((cp % 4096) / 64), 128 + cp % 64)
+                return sprintf("%c%c%c%c", 240 + int(cp / 262144), 128 + int((cp % 262144) / 4096), 128 + int((cp % 4096) / 64), 128 + cp % 64)
+            }
+            function unesc(s,    out, i, n, h, cp) {
+                out = ""
+                for (i = 1; i <= length(s); i++) {
+                    if (substr(s, i, 1) != "\\") {
+                        out = out substr(s, i, 1)
+                        continue
+                    }
+                    i++
+                    if (i > length(s)) { out = out "\\"; break }
+                    n = substr(s, i, 1)
+                    if (n == "n" || n == "r" || n == "t" || n == "b" || n == "f") out = out " "
+                    else if (n == "\"") out = out "\""
+                    else if (n == "\\") out = out "\\"
+                    else if (n == "/") out = out "/"
+                    else if (n == "u") {
+                        h = substr(s, i + 1, 4)
+                        if (length(h) == 4 && h ~ /^[0-9a-fA-F]+$/) {
+                            cp = hexval(h)
+                            out = out (cp >= 55296 && cp <= 57343 ? "\\u" h : utf8(cp))
+                            i += 4
+                        } else {
+                            out = out "\\u"
+                        }
+                    } else out = out "\\" n
+                }
+                return out
             }
             function get_str(chunk, key,    pat, s) {
                 pat = "\"" key "\"[ \t]*:[ \t]*\""
@@ -103,7 +139,7 @@ __zenodo__() {
                 if (chunk ~ /"submitted"[ \t]*:[ \t]*false/) return 1
                 return 0
             }
-            function get_creators(chunk,    s, out, name_pat, m) {
+            function get_creators_sep(chunk, sep,    s, out, name_pat, m) {
                 out = ""
                 if (match(chunk, /"creators"[ \t]*:[ \t]*\[[^\]]*\]/)) {
                     s = substr(chunk, RSTART, RLENGTH)
@@ -112,10 +148,13 @@ __zenodo__() {
                         m = substr(s, RSTART, RLENGTH)
                         s = substr(s, RSTART + RLENGTH)
                         sub(/^"name"[ \t]*:[ \t]*"/, "", m); sub(/"$/, "", m)
-                        out = (out == "" ? unesc(m) : out ", " unesc(m))
+                        out = (out == "" ? unesc(m) : out sep unesc(m))
                     }
                 }
                 return out
+            }
+            function get_creators(chunk) {
+                return get_creators_sep(chunk, ", ")
             }
             { raw = raw $0 "\n" }
             END {
@@ -141,6 +180,32 @@ __zenodo__() {
                     if (is_draft(raw)) print "draft"
                     else if (raw ~ /"submitted"[ \t]*:[ \t]*true/ || get_str(raw, "state") == "done") print "published"
                     else print "unknown"
+                    exit 0
+                }
+                if (mode == "metadata") {
+                    id = get_num(raw, "id")
+                    if (id == "") exit 1
+                    title = get_str(raw, "title"); if (title == "") title = "Untitled"
+                    authors = get_creators_sep(raw, "; ")
+                    pub = get_str(raw, "publication_date")
+                    if (pub == "") pub = substr(get_str(raw, "created"), 1, 10)
+                    doi = get_str(raw, "doi")
+                    html = get_str(raw, "self_html")
+                    if (html == "") html = get_str(raw, "html")
+                    rtype = get_str(raw, "publication_type")
+                    if (rtype == "") rtype = get_str(raw, "subtype")
+                    if (rtype == "") rtype = get_str(raw, "upload_type")
+                    if (rtype == "preprint" || rtype == "workingpaper") t = "preprint"
+                    else if (rtype == "article") t = "journal-article"
+                    else if (rtype == "conferencepaper") t = "conference-paper"
+                    else if (rtype == "book") t = "book"
+                    else if (rtype == "section") t = "book-chapter"
+                    else if (rtype == "thesis") t = "dissertation"
+                    else if (rtype == "report") t = "report"
+                    else if (rtype == "software") t = "software"
+                    else t = (rtype == "" ? "preprint" : "other")
+                    journal = get_str(raw, "journal_title")
+                    printf "title\t%s\nauthors\t%s\nabstract\t%s\ndate\t%s\ndoi\t%s\nurl\t%s\ntype\t%s\njournal\t%s\n", title, authors, get_str(raw, "description"), pub, doi, html, t, journal
                     exit 0
                 }
                 if (mode == "detailed") {
@@ -319,6 +384,31 @@ __zenodo__() {
 
         __preprint_zenodo_fail "Unable to fetch Zenodo record '$id'"
         return 1
+    }
+
+    __preprint_provider_zenodo_resolve_url() {
+        local url="$1" id="" base_url token
+        if [[ "$url" =~ zenodo\.org/(records?|deposit)/([0-9]+) ]]; then
+            id="${BASH_REMATCH[2]}"
+        elif [[ "$url" =~ 10\.(5281|5072)/zenodo\.([0-9]+) ]]; then
+            id="${BASH_REMATCH[2]}"
+        else
+            return 1
+        fi
+
+        if [[ "$url" == *sandbox.zenodo.org* || "$url" == *10.5072/zenodo.* ]]; then
+            base_url="https://sandbox.zenodo.org/api"
+        else
+            base_url="$(__preprint_zenodo_base_url)"
+        fi
+        token="$(__preprint_zenodo_token)"
+
+        __preprint_zenodo_request GET "${base_url}/records/${id}"
+        if [[ "$PREPRINT_ZENODO_HTTP_CODE" != 2* && -n "$token" ]]; then
+            __preprint_zenodo_request GET "${base_url}/deposit/depositions/${id}"
+        fi
+        [[ "$PREPRINT_ZENODO_HTTP_CODE" != 2* ]] && return 1
+        __preprint_parse_zenodo_json "metadata" <<< "$PREPRINT_ZENODO_BODY"
     }
 
     __preprint_provider_zenodo_search() {

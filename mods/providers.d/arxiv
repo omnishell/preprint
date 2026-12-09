@@ -35,7 +35,11 @@ __arxiv__() {
                 date_val = (pub != "" ? pub : upd)
                 pub_short = (date_val != "" ? substr(date_val, 1, 10) : "N/A")
                 if (authors == "") authors = "Unknown Author"
-                if (mode == "detailed") {
+                if (mode == "metadata") {
+                    meta_authors = authors; gsub(/, /, "; ", meta_authors)
+                    base_id = id; sub(/v[0-9]+$/, "", base_id)
+                    printf "title\t%s\nauthors\t%s\nabstract\t%s\ndate\t%s\narxiv\t%s\nurl\thttps://arxiv.org/abs/%s\ntype\tpreprint\n", title, meta_authors, summary, pub_short, base_id, base_id
+                } else if (mode == "detailed") {
                     printf "ID:        %s\nStatus:    PUBLISHED\nTitle:     %s\nPublished: %s\nAuthors:   %s\nCategory:  %s\nComments:  %s\nURL:       https://arxiv.org/abs/%s\nPDF:       https://arxiv.org/pdf/%s.pdf\nAbstract:\n  %s\n", id, title, pub_short, authors, (cat ? cat : "N/A"), (comment ? comment : "-"), id, id, summary
                 } else {
                     printf "[%s] (%s) [PUBLISHED] %s   %s\n", id, pub_short, title, authors
@@ -242,6 +246,27 @@ __arxiv__() {
     __preprint_provider_arxiv_get() {
         local id="${1#arXiv:}"
         curl -sSL "https://export.arxiv.org/api/query?id_list=${id}" | __preprint_parse_arxiv_atom "detailed" || echo "No entry found for '$id'."
+    }
+
+    __preprint_provider_arxiv_resolve_url() {
+        local url="$1" id=""
+        case "$url" in
+            *arxiv.org/abs/*)            id="${url#*arxiv.org/abs/}" ;;
+            *arxiv.org/pdf/*)            id="${url#*arxiv.org/pdf/}" ;;
+            *doi.org/10.48550/arXiv.*)   id="${url#*doi.org/10.48550/arXiv.}" ;;
+            *doi.org/10.48550/arxiv.*)   id="${url#*doi.org/10.48550/arxiv.}" ;;
+            *) return 1 ;;
+        esac
+        id="${id%%[?#]*}"
+        id="${id%/}"
+        id="${id%.pdf}"
+        [[ -z "$id" ]] && return 1
+
+        local resp
+        resp=$(curl -fsSL --connect-timeout 5 --max-time 20 \
+            "https://export.arxiv.org/api/query?id_list=${id}" 2>/dev/null)
+        [[ -z "$resp" ]] && return 1
+        __preprint_parse_arxiv_atom "metadata" <<< "$resp"
     }
 
     __preprint_provider_arxiv_search() {

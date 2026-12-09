@@ -41,6 +41,7 @@ __hal__() {
                 hid = ""; ver = ""; title = ""; authors = ""; dom = ""
                 pdate = ""; pubdate = ""; subdate = ""; tdate = ""; pyear = ""
                 uri = ""; doi = ""; arx = ""; pdf = ""; ffirst = ""; stype = ""; abstract = ""
+                journal = ""; doctype = ""
                 cur_arr = ""; cur_field = ""
                 next
             }
@@ -64,7 +65,15 @@ __hal__() {
                     if (pdf == "" && arx != "") pdf = "https://arxiv.org/pdf/" arx ".pdf (via arXiv)"
                     if (pdf == "" && stype == "notice") pdf = "None (metadata-only notice)"
 
-                    if (mode == "detailed") {
+                    if (mode == "metadata") {
+                        meta_authors = authors; gsub(/, /, "; ", meta_authors)
+                        t = "preprint"
+                        if (doctype == "ART") t = "journal-article"
+                        else if (doctype == "COMM" || doctype == "POSTER") t = "conference-paper"
+                        else if (doctype == "THESE") t = "dissertation"
+                        else if (doctype == "REPORT") t = "report"
+                        printf "title\t%s\nauthors\t%s\nabstract\t%s\ndate\t%s\ndoi\t%s\nurl\t%s\nhal\t%s\ntype\t%s\njournal\t%s\n", title, meta_authors, abstract, date, doi, (uri != "" ? uri : "https://hal.science/" hid), hid, t, journal
+                    } else if (mode == "detailed") {
                         printf "ID:        %s\nStatus:    PUBLISHED\nTitle:     %s\nDate:      %s\nAuthors:   %s\nDomain:    %s\nDOI:       %s\nURL:       %s\nPDF:       %s\nAbstract:\n  %s\n", hid, title, date, authors, (dom ? dom : "N/A"), (doi ? doi : "N/A"), uri, (pdf ? pdf : "N/A"), abstract
                     } else {
                         printf "[%s] (%s) [PUBLISHED] %s   %s\n", hid, date, title, authors
@@ -111,6 +120,8 @@ __hal__() {
                     else if (cur_field == "fileMain_s")          pdf = val
                     else if (cur_field == "files_s")             { if (ffirst == "") ffirst = val }
                     else if (cur_field == "domain_s")            { if (dom == "") dom = val }
+                    else if (cur_field == "journalTitle_s")      { if (journal == "") journal = val }
+                    else if (cur_field == "docType_s")           { if (doctype == "") doctype = val }
                     else if (cur_field == "title_s")             { if (title == "") title = val }
                     else if (cur_field == "abstract_s")          { if (abstract == "") abstract = val }
                     else if (cur_field == "authFullName_s")      { if (val != "") authors = (authors == "" ? val : authors ", " val) }
@@ -241,6 +252,27 @@ __hal__() {
         fi
         local hal_fl="halId_s,version_i,title_s,authFullName_s,abstract_s,domain_s,producedDate_s,publicationDate_s,submittedDate_s,submittedDate_tdate,publicationDateY_i,doiId_s,arxivId_s,submitType_s,uri_s,fileMain_s,files_s"
         curl -sSL "https://api.archives-ouvertes.fr/search/?q=halId_s:${base_id}&fl=${hal_fl}&wt=xml" | __preprint_parse_hal_xml "detailed" || echo "No entry found in HAL."
+    }
+
+    __preprint_provider_hal_resolve_url() {
+        local url="$1" id=""
+        case "$url" in
+            *hal.science/*)             id="${url#*hal.science/}" ;;
+            *hal.archives-ouvertes.fr/*) id="${url#*hal.archives-ouvertes.fr/}" ;;
+            *) return 1 ;;
+        esac
+        id="${id%%[?#]*}"
+        id="${id%/}"
+        id="${id%%/*}"
+        [[ "$id" =~ ^[a-z]+-[0-9]+v?[0-9]*$ ]] || return 1
+
+        local base_id="${id%v[0-9]*}"
+        local hal_fl="halId_s,version_i,title_s,authFullName_s,abstract_s,domain_s,producedDate_s,publicationDate_s,submittedDate_s,submittedDate_tdate,publicationDateY_i,doiId_s,arxivId_s,submitType_s,uri_s,fileMain_s,files_s,journalTitle_s,docType_s"
+        local resp
+        resp=$(curl -fsSL --connect-timeout 5 --max-time 20 \
+            "https://api.archives-ouvertes.fr/search/?q=halId_s:${base_id}&fl=${hal_fl}&wt=xml" 2>/dev/null)
+        [[ -z "$resp" ]] && return 1
+        __preprint_parse_hal_xml "metadata" <<< "$resp"
     }
 
     __preprint_provider_hal_search() {
