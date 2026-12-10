@@ -7,11 +7,11 @@ __hal__() {
         --requires-category "true" \
         --deposit "true" \
         --update "true" \
-        --publish "true" \
+        --publish "false" \
         --remove "true" \
         --source-kind "pdf" \
         --auth "basic,token" \
-        --desc "HAL Open Archive (stage drafts/revisions via send/update, finalize via publish)"
+        --desc "HAL Open Archive (submit deposits and new versions via SWORD v2)"
 
     __preprint_hal_sword_url() {
         local sb
@@ -48,6 +48,7 @@ __hal__() {
                 pdate = ""; pubdate = ""; subdate = ""; tdate = ""; pyear = ""
                 uri = ""; doi = ""; arx = ""; pdf = ""; ffirst = ""; stype = ""; abstract = ""
                 journal = ""; doctype = ""
+                orcids = ""; n_auth = 0; n_orc = 0
                 cur_arr = ""; cur_field = ""
                 next
             }
@@ -73,12 +74,17 @@ __hal__() {
 
                     if (mode == "metadata") {
                         meta_authors = authors; gsub(/, /, "; ", meta_authors)
+                        meta_orcids = ""
+                        # authORCIDIdExt_s is not guaranteed to be positionally
+                        # aligned with authFullName_s; only forward it when the
+                        # two arrays describe the same number of authors.
+                        if (n_auth > 0 && n_auth == n_orc) meta_orcids = orcids
                         t = "preprint"
                         if (doctype == "ART") t = "journal-article"
                         else if (doctype == "COMM" || doctype == "POSTER") t = "conference-paper"
                         else if (doctype == "THESE") t = "dissertation"
                         else if (doctype == "REPORT") t = "report"
-                        printf "title\t%s\nauthors\t%s\nabstract\t%s\ndate\t%s\ndoi\t%s\nurl\t%s\nhal\t%s\ntype\t%s\njournal\t%s\n", title, meta_authors, abstract, date, doi, (uri != "" ? uri : "https://hal.science/" hid), hid, t, journal
+                        printf "title\t%s\nauthors\t%s\nabstract\t%s\ndate\t%s\ndoi\t%s\nurl\t%s\nhal\t%s\ntype\t%s\njournal\t%s\n%s", title, meta_authors, abstract, date, doi, (uri != "" ? uri : "https://hal.science/" hid), hid, t, journal, (meta_orcids != "" ? "orcids\t" meta_orcids "\n" : "")
                     } else if (mode == "detailed") {
                         printf "ID:        %s\nStatus:    PUBLISHED\nTitle:     %s\nDate:      %s\nAuthors:   %s\nDomain:    %s\nDOI:       %s\nURL:       %s\nPDF:       %s\nAbstract:\n  %s\n", hid, title, date, authors, (dom ? dom : "N/A"), (doi ? doi : "N/A"), uri, (pdf ? pdf : "N/A"), abstract
                     } else {
@@ -130,7 +136,8 @@ __hal__() {
                     else if (cur_field == "docType_s")           { if (doctype == "") doctype = val }
                     else if (cur_field == "title_s")             { if (title == "") title = val }
                     else if (cur_field == "abstract_s")          { if (abstract == "") abstract = val }
-                    else if (cur_field == "authFullName_s")      { if (val != "") authors = (authors == "" ? val : authors ", " val) }
+                    else if (cur_field == "authFullName_s")      { n_auth++; if (val != "") authors = (authors == "" ? val : authors ", " val) }
+                    else if (cur_field == "authORCIDIdExt_s")    { n_orc++; if (n_orc == 1) orcids = val; else orcids = orcids ";" val }
                     cur_field = ""
                 }
             }
@@ -317,7 +324,7 @@ __hal__() {
         [[ "$id" =~ ^[a-z]+-[0-9]+v?[0-9]*$ ]] || return 1
 
         local base_id="${id%v[0-9]*}"
-        local hal_fl="halId_s,version_i,title_s,authFullName_s,abstract_s,domain_s,producedDate_s,publicationDate_s,submittedDate_s,submittedDate_tdate,publicationDateY_i,doiId_s,arxivId_s,submitType_s,uri_s,fileMain_s,files_s,journalTitle_s,docType_s"
+        local hal_fl="halId_s,version_i,title_s,authFullName_s,authORCIDIdExt_s,abstract_s,domain_s,producedDate_s,publicationDate_s,submittedDate_s,submittedDate_tdate,publicationDateY_i,doiId_s,arxivId_s,submitType_s,uri_s,fileMain_s,files_s,journalTitle_s,docType_s"
         local resp
         resp=$(curl -fsSL --connect-timeout 5 --max-time 20 \
             "https://api.archives-ouvertes.fr/search/?q=halId_s:${base_id}&fl=${hal_fl}&wt=xml" 2>/dev/null)
@@ -334,8 +341,8 @@ __hal__() {
         curl -sSL "https://api.archives-ouvertes.fr/search/?q=${enc_term}&fl=${hal_fl}&sort=producedDate_tdate+${hal_dir}&start=${start}&rows=${rows}&wt=xml" | __preprint_parse_hal_xml "compact" || echo "No entries found in HAL."
     }
 
-    # Shared deposit/revision staging helper for HAL SWORD v2
-    __preprint_hal_stage_deposit() {
+    # Shared deposit/revision submission helper for HAL SWORD v2
+    __preprint_hal_submit_deposit() {
         local update_target="${1:-}"
         local file="$PREPRINT_SEND_FILE" meta="$PREPRINT_SEND_META" title="$PREPRINT_SEND_TITLE"
         local author="$PREPRINT_SEND_AUTHOR" abstract="$PREPRINT_SEND_ABSTRACT" category="$PREPRINT_SEND_CATEGORY"
@@ -404,8 +411,12 @@ __hal__() {
             [[ -n "$kw_terms" ]] && kw_xml=$'<keywords scheme="author">\n'"${kw_terms%$'\n'}"$'\n              </keywords>'
         fi
 
-        local IFS=';' a idx=0
-        for a in $author; do
+        local -a author_arr=() orcid_arr=()
+        IFS=';' read -ra author_arr <<< "$author" || true
+        IFS=';' read -ra orcid_arr <<< "${PREPRINT_SEND_ORCIDS:-}" || true
+        local a idx a_orcid
+        for (( idx=0; idx<${#author_arr[@]}; idx++ )); do
+            a="${author_arr[$idx]}"
             a="${a#"${a%%[![:space:]]*}"}"
             a="${a%"${a##*[![:space:]]}"}"
             [[ -z "$a" ]] && continue
@@ -418,13 +429,14 @@ __hal__() {
                 first="${a% *}"
                 last="${a##* }"
             fi
+            a_orcid="$(__preprint_norm_orcid "${orcid_arr[$idx]:-}")"
             local author_ids=""
             if (( idx == 0 )); then
                 [[ -n "$idhal" ]] && author_ids+="<idno type=\"idhal\" notation=\"string\">$(__preprint_xml_escape "$idhal")</idno>"
-                [[ -n "$orcid" ]] && author_ids+="<idno type=\"ORCID\">https://orcid.org/$(__preprint_xml_escape "$orcid")</idno>"
+                [[ -z "$a_orcid" && -n "$orcid" && -z "${PREPRINT_SEND_FROM:-}" ]] && a_orcid="$(__preprint_norm_orcid "$orcid")"
             fi
+            [[ -n "$a_orcid" ]] && author_ids+="<idno type=\"ORCID\">https://orcid.org/$(__preprint_xml_escape "$a_orcid")</idno>"
             authors_xml+="              <author role=\"aut\"><persName><forename>$(__preprint_xml_escape "$first")</forename><surname>$(__preprint_xml_escape "$last")</surname></persName>${author_ids}</author>"$'\n'
-            ((idx++))
         done
 
         [[ -n "$doi" ]] && idno_xml+="              <idno type=\"doi\">$(__preprint_xml_escape "$doi")</idno>"$'\n'
@@ -510,16 +522,14 @@ EOF
 
         local http_method="POST"
         local target_iri="$sword_url"
-        local extra_headers=(-H "In-Progress: true")
 
         if [[ -n "$update_target" ]]; then
             local base_hal="${update_target%v[0-9]*}"
             http_method="PUT"
             target_iri="${sword_root}/${base_hal}"
-            extra_headers+=(-H "X-Allow-Completion: true")
-            __log "Staging new version for '$base_hal' on HAL SWORD v2 API ($target_iri, In-Progress: true)..." -t info -l preprint
+            __log "Submitting new version for '$base_hal' on HAL SWORD v2 API ($target_iri)..." -t info -l preprint
         else
-            __log "Staging draft '$upload_file' on HAL SWORD v2 API ($target_iri, In-Progress: true)..." -t info -l preprint
+            __log "Submitting deposit '$upload_file' on HAL SWORD v2 API ($target_iri)..." -t info -l preprint
         fi
 
         local resp http_code
@@ -527,29 +537,22 @@ EOF
             -H "Content-Type: ${content_type}" \
             -H "Content-Disposition: attachment; filename=$(basename "$upload_file")" \
             -H "Packaging: ${packaging}" \
-            "${extra_headers[@]}" \
             --data-binary @"$upload_file" \
             "$target_iri" 2>&1)
 
         http_code="${resp##*$'\n'}"
         local body="${resp%$'\n'*}"
         if [[ "$http_code" =~ ^20[012]$ ]]; then
-            local hal_id edit_iri
+            local hal_id
             hal_id=$(LC_ALL=C awk 'match($0, /<id>[^<]+<\/id>/) { s = substr($0, RSTART + 4, RLENGTH - 9); print s; exit }' <<< "$body")
-            edit_iri=$(LC_ALL=C awk 'match($0, /rel="edit"[^>]*href="[^"]+"/) { s = substr($0, RSTART, RLENGTH); sub(/^.*href="/, "", s); sub(/"$/, "", s); print s; exit }' <<< "$body")
             [[ -z "$hal_id" && -n "$update_target" ]] && hal_id="${update_target%v[0-9]*}"
-            [[ -z "$hal_id" ]] && hal_id="hal-draft-$(date +%s)"
-            [[ -z "$edit_iri" ]] && edit_iri="${sword_root}/${hal_id}"
-
-            local cache_dir="${XDG_DATA_HOME:-$HOME/.local/share}/omni/preprint/hal_drafts"
-            mkdir -p "$cache_dir"
-            local cached_pkg="${cache_dir}/${hal_id}_$(basename "$upload_file")"
-            cp "$upload_file" "$cached_pkg"
             [[ -n "$tmp_dir" ]] && rm -rf "$tmp_dir"
 
-            PREPRINT_LAST_DRAFT_ID="$hal_id"
-            __preprint_draft_save "hal" "$hal_id" "$pub_date" "$title" "${author//;/, }" "$cached_pkg" "${content_type}|${packaging}|${edit_iri}"
-            __log "HAL draft staged (ID: $hal_id). Run 'preprint paper publish $hal_id -d hal' to finalize publication." -t success -l preprint
+            if [[ -n "$update_target" ]]; then
+                __log "HAL new version submitted${hal_id:+ (ID: $hal_id)}. HAL will review it before publication." -t success -l preprint
+            else
+                __log "HAL deposit submitted${hal_id:+ (ID: $hal_id)}. HAL will review it before publication." -t success -l preprint
+            fi
             echo "$body"
         else
             [[ -n "$tmp_dir" ]] && rm -rf "$tmp_dir"
@@ -560,90 +563,12 @@ EOF
     }
 
     __preprint_provider_hal_send() {
-        __preprint_hal_stage_deposit ""
+        __preprint_hal_submit_deposit ""
     }
 
     __preprint_provider_hal_update() {
         local target_id="$1"
-        __preprint_hal_stage_deposit "$target_id"
-    }
-
-    # Finalizes a staged [DRAFT] deposit or revision on HAL (In-Progress: false)
-    __preprint_provider_hal_publish() {
-        local id="$1"
-        [[ -z "$id" ]] && { __log "HAL draft ID required: preprint paper publish <id> -d hal" -t error -l preprint; return 1; }
-
-        local user pass token sword_url sword_root auth_args=()
-        user="${HAL_USER:-$(__preprint_get_conf hal user)}"
-        pass="${HAL_PASS:-$(__preprint_get_conf hal pass)}"
-        token="${HAL_TOKEN:-$(__preprint_get_conf hal token)}"
-        sword_url="$(__preprint_hal_sword_url)"
-        sword_root="$(__preprint_hal_sword_root)"
-
-        if [[ -n "$token" ]]; then
-            auth_args=(-H "Authorization: Bearer $token")
-        elif [[ -n "$user" && -n "$pass" ]]; then
-            auth_args=(-u "${user}:${pass}")
-        else
-            __log "HAL credentials missing." -t error -l preprint
-            return 1
-        fi
-
-        local draft_row cached_pkg="" extra="" content_type="application/zip" packaging="http://purl.org/net/sword-types/AOfr" edit_iri="${sword_root}/${id%v[0-9]*}"
-        if draft_row="$(__preprint_draft_get "hal" "$id" 2>/dev/null)"; then
-            IFS=$'\t' read -r _ _ _ _ _ cached_pkg extra <<< "$draft_row"
-            if [[ "$extra" == *"|"* ]]; then
-                content_type="${extra%%|*}"
-                local rest="${extra#*|}"
-                packaging="${rest%%|*}"
-                edit_iri="${rest#*|}"
-            fi
-        fi
-
-        __log "Publishing HAL draft '$id' ($edit_iri, In-Progress: false)..." -t info -l preprint
-        local resp http_code
-        if [[ -n "$cached_pkg" && -f "$cached_pkg" ]]; then
-            resp=$(curl -sS -w "\n%{http_code}" -X PUT "${auth_args[@]}" \
-                -H "Content-Type: ${content_type}" \
-                -H "Content-Disposition: attachment; filename=$(basename "$cached_pkg")" \
-                -H "Packaging: ${packaging}" \
-                -H "In-Progress: false" \
-                -H "X-Allow-Completion: true" \
-                --data-binary @"$cached_pkg" \
-                "$edit_iri" 2>&1)
-            http_code="${resp##*$'\n'}"
-
-            if [[ ! "$http_code" =~ ^20[0124]$ ]]; then
-                resp=$(curl -sS -w "\n%{http_code}" -X POST "${auth_args[@]}" \
-                    -H "Content-Type: ${content_type}" \
-                    -H "Content-Disposition: attachment; filename=$(basename "$cached_pkg")" \
-                    -H "Packaging: ${packaging}" \
-                    -H "In-Progress: false" \
-                    -H "X-Allow-Completion: true" \
-                    --data-binary @"$cached_pkg" \
-                    "$sword_url" 2>&1)
-                http_code="${resp##*$'\n'}"
-            fi
-        else
-            resp=$(curl -sS -w "\n%{http_code}" -X POST "${auth_args[@]}" \
-                -H "In-Progress: false" \
-                -H "X-Allow-Completion: true" \
-                -H "Content-Length: 0" \
-                "$edit_iri" 2>&1)
-            http_code="${resp##*$'\n'}"
-        fi
-
-        local body="${resp%$'\n'*}"
-        if [[ "$http_code" =~ ^20[0124]$ ]]; then
-            local final_id
-            final_id=$(LC_ALL=C awk 'match($0, /<id>[^<]+<\/id>/) { s = substr($0, RSTART + 4, RLENGTH - 9); print s; exit }' <<< "$body")
-            __log "HAL draft '$id' published${final_id:+ (HAL ID: $final_id)}!" -t success -l preprint
-            return 0
-        else
-            __log "Failed to publish HAL draft '$id' (HTTP $http_code)." -t error -l preprint
-            echo "$body" >&2
-            return 1
-        fi
+        __preprint_hal_submit_deposit "$target_id"
     }
 
     __preprint_provider_hal_rm() {

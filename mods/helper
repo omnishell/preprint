@@ -478,6 +478,7 @@ EOF
                     arxiv)                        PREPRINT_SEND_EXT_IDS["arxiv"]="$v" ;;
                     hal)                          PREPRINT_SEND_EXT_IDS["hal"]="$v" ;;
                     hexagon)                      PREPRINT_SEND_EXT_IDS["hexagon"]="$v" ;;
+                    orcid|orcids)                 [[ -z "${PREPRINT_SEND_ORCIDS:-}" ]] && PREPRINT_SEND_ORCIDS="$(__preprint_norm_orcid_list "$v")" ;;
                     url)                          [[ -z "$PREPRINT_SEND_URL" ]] && PREPRINT_SEND_URL="$v" ;;
                     journal|venue)                [[ -z "$PREPRINT_SEND_JOURNAL" ]] && PREPRINT_SEND_JOURNAL="$v" ;;
                     type)                         PREPRINT_SEND_TYPE="$v" ;;
@@ -495,10 +496,11 @@ EOF
         info="$(__preprint_call "$db" get "$target_id" 2>/dev/null)" || return 0
         [[ -z "$info" || "$info" == "No "* ]] && return 0
 
-        local ex_title ex_authors ex_cat ex_msc ex_kw ex_abs
+        local ex_title ex_authors ex_cat ex_msc ex_kw ex_abs ex_orcids
         ex_title=$(LC_ALL=C awk '/^Title:[ \t]+/ { sub(/^Title:[ \t]+/, ""); print; exit }' <<< "$info")
         ex_authors=$(LC_ALL=C awk '/^Authors:[ \t]+/ { sub(/^Authors:[ \t]+/, ""); print; exit }' <<< "$info")
         [[ "$db" != "scholar" ]] && ex_authors="${ex_authors//, /; }"
+        ex_orcids=$(LC_ALL=C awk '/^ORCIDs:[ \t]+/ { sub(/^ORCIDs:[ \t]+/, ""); print; exit }' <<< "$info")
         ex_cat=$(LC_ALL=C awk '/^(Subject|Category|Domain):[ \t]+/ { sub(/^[^:]+:[ \t]+/, ""); print; exit }' <<< "$info")
         ex_msc=$(LC_ALL=C awk '/^MSC:[ \t]+/ { sub(/^MSC:[ \t]+/, ""); print; exit }' <<< "$info")
         ex_kw=$(LC_ALL=C awk '/^Keywords:[ \t]+/ { sub(/^Keywords:[ \t]+/, ""); print; exit }' <<< "$info")
@@ -510,6 +512,7 @@ EOF
 
         [[ -z "$PREPRINT_SEND_TITLE" && -n "$ex_title" && "$ex_title" != "N/A" && "$ex_title" != "Untitled" ]] && PREPRINT_SEND_TITLE="$ex_title"
         [[ -z "$PREPRINT_SEND_AUTHOR" && -n "$ex_authors" && "$ex_authors" != "N/A" && "$ex_authors" != Unknown* ]] && PREPRINT_SEND_AUTHOR="$ex_authors"
+        [[ -z "${PREPRINT_SEND_ORCIDS:-}" && -n "$ex_orcids" && "$ex_orcids" != "N/A" ]] && PREPRINT_SEND_ORCIDS="$(__preprint_norm_orcid_list "$ex_orcids")"
         [[ -z "$PREPRINT_SEND_CATEGORY" && -n "$ex_cat" && "$ex_cat" != "N/A" ]] && PREPRINT_SEND_CATEGORY="$ex_cat"
         [[ -z "${PREPRINT_SEND_MSC:-}" && -n "$ex_msc" && "$ex_msc" != "N/A" ]] && PREPRINT_SEND_MSC="$ex_msc"
         [[ -z "${PREPRINT_SEND_KEYWORDS:-}" && -n "$ex_kw" && "$ex_kw" != "N/A" ]] && PREPRINT_SEND_KEYWORDS="$ex_kw"
@@ -693,6 +696,51 @@ EOF
         printf '%s' "$s"
     }
 
+    # Normalizes an ORCID iD to its bare 0000-0000-0000-0000 form. Returns an
+    # empty string when the value is missing or not a syntactically valid iD.
+    __preprint_norm_orcid() {
+        local o="${1:-}"
+        [[ -z "$o" ]] && return 0
+        o="${o//[[:space:]]/}"
+        o="${o//\\/}"
+        o="${o#https://orcid.org/}"; o="${o#http://orcid.org/}"
+        o="${o#orcid.org/}"
+        o="${o#[Oo][Rr][Cc][Ii][Dd]:}"
+        if [[ "$o" =~ ^([0-9]{4})-([0-9]{4})-([0-9]{4})-([0-9]{3}[0-9Xx])$ ]]; then
+            printf '%s-%s-%s-%s' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]^^}"
+        fi
+    }
+
+    # Normalizes a ';'-separated ORCID list while preserving empty slots so it
+    # stays aligned with an equally-sized author list.
+    __preprint_norm_orcid_list() {
+        local raw="${1:-}" out="" item
+        local -a items=()
+        local i
+        IFS=';' read -ra items <<< "$raw" || true
+        for (( i=0; i<${#items[@]}; i++ )); do
+            item="$(__preprint_norm_orcid "${items[$i]}")"
+            if (( i == 0 )); then out="$item"; else out+=";${item}"; fi
+        done
+        printf '%s' "$out"
+    }
+
+    # Returns the ORCID iD configured for a target provider (env var first, then
+    # PREPRINT_CONF). Used as a first-author fallback for local-file sends when
+    # neither the source metadata nor --orcid supplied one.
+    __preprint_fallback_orcid() {
+        local db="$(__preprint_norm_db "$1")" fallback="" env_o
+        [[ -z "$db" || -n "${PREPRINT_SEND_FROM:-}" ]] && return 0
+        case "$db" in
+            zenodo|hal|hexagon) ;;
+            *) return 0 ;;
+        esac
+        env_o="${db^^}_ORCID"
+        fallback="${!env_o:-}"
+        [[ -z "$fallback" ]] && fallback="$(__preprint_get_conf "$db" orcid)"
+        __preprint_norm_orcid "$fallback"
+    }
+
     __preprint_xml_escape() {
         local s="$1"
         s="${s//&/&amp;}"
@@ -811,7 +859,7 @@ EOF
                 mm = (n >= 2 ? a[2] : "01"); dd = (n >= 3 ? a[3] : "01")
                 return a[1] "-" sprintf("%02d", mm + 0) "-" sprintf("%02d", dd + 0)
             }
-            function get_authors(chunk,    s, len, i, c, in_str, esc, depth, start, n, objs, given, family, name, out) {
+            function get_authors(chunk,    s, len, i, c, in_str, esc, depth, start, n, objs, given, family, name, out, oid, oid_str) {
                 if (!match(chunk, /"author"[ \t]*:[ \t]*\[/)) return ""
                 s = substr(chunk, RSTART + RLENGTH - 1)
                 len = length(s); in_str = 0; esc = 0; depth = 0; start = 0; n = 0
@@ -838,13 +886,27 @@ EOF
                     }
                 }
                 out = ""
+                crossref_orcids = ""
                 for (i = 1; i <= n; i++) {
                     given = get_str(objs[i], "given"); family = get_str(objs[i], "family")
                     name = get_str(objs[i], "name")
                     if (name == "" && (given != "" || family != "")) {
                         name = (given != "" && family != "" ? given " " family : (given != "" ? given : family))
                     }
-                    if (name != "") out = (out == "" ? name : out "; " name)
+                    if (name == "") continue
+                    oid = ""
+                    if (match(objs[i], /"ORCID"[ \t]*:[ \t]*"[^"]*"/)) {
+                        oid_str = substr(objs[i], RSTART, RLENGTH)
+                        sub(/^"ORCID"[ \t]*:[ \t]*"/, "", oid_str); sub(/"$/, "", oid_str)
+                        oid = unesc(oid_str)
+                    }
+                    if (out == "") {
+                        out = name
+                        crossref_orcids = oid
+                    } else {
+                        out = out "; " name
+                        crossref_orcids = crossref_orcids ";" oid
+                    }
                 }
                 return out
             }
@@ -871,7 +933,7 @@ EOF
                 else if (typ == "dataset") typ = "dataset"
                 else if (typ == "") typ = "other"
 
-                printf "title\t%s\nauthors\t%s\nabstract\t%s\ndate\t%s\ndoi\t%s\nurl\thttps://doi.org/%s\ntype\t%s\njournal\t%s\n", title, authors, abs, date, doi, doi, typ, journal
+                printf "title\t%s\nauthors\t%s\nabstract\t%s\ndate\t%s\ndoi\t%s\nurl\thttps://doi.org/%s\ntype\t%s\njournal\t%s\norcids\t%s\n", title, authors, abs, date, doi, doi, typ, journal, crossref_orcids
             }
         ' <<< "$json"
     }
@@ -897,6 +959,9 @@ EOF
                     ;;
                 arxiv|hal|hexagon)
                     [[ -z "${PREPRINT_SEND_EXT_IDS[$key]:-}" ]] && PREPRINT_SEND_EXT_IDS["$key"]="$value"
+                    ;;
+                orcid|orcids)
+                    [[ -z "${PREPRINT_SEND_ORCIDS:-}" ]] && PREPRINT_SEND_ORCIDS="$(__preprint_norm_orcid_list "$value")"
                     ;;
             esac
         done <<< "$meta"
@@ -1832,6 +1897,7 @@ EOF
     __preprint_paper_send() {
         local PREPRINT_SEND_FILE="" db="" PREPRINT_SEND_META="" PREPRINT_SEND_TITLE=""
         local PREPRINT_SEND_AUTHOR="" PREPRINT_SEND_AFFILIATIONS="" PREPRINT_SEND_EMAILS=""
+        local PREPRINT_SEND_ORCIDS=""
         local PREPRINT_SEND_ABSTRACT="" PREPRINT_SEND_CATEGORY=""
         local PREPRINT_SEND_MSC="" PREPRINT_SEND_KEYWORDS="" PREPRINT_SEND_COMMENTS=""
         local PREPRINT_SEND_DOI="" PREPRINT_SEND_URL="" PREPRINT_SEND_FROM="" PREPRINT_SEND_JOURNAL=""
@@ -1872,6 +1938,8 @@ EOF
                 --title=*)        PREPRINT_SEND_TITLE="${1#*=}"; shift ;;
                 -a|--author)      PREPRINT_SEND_AUTHOR="$2"; shift 2 ;;
                 --author=*)       PREPRINT_SEND_AUTHOR="${1#*=}"; shift ;;
+                --orcid|--orcids) PREPRINT_SEND_ORCIDS="$(__preprint_norm_orcid_list "$2")"; shift 2 ;;
+                --orcid=*|--orcids=*) PREPRINT_SEND_ORCIDS="$(__preprint_norm_orcid_list "${1#*=}")"; shift ;;
                 --affiliation|--address) PREPRINT_SEND_AFFILIATIONS="$2"; shift 2 ;;
                 --affiliation=*|--address=*) PREPRINT_SEND_AFFILIATIONS="${1#*=}"; shift ;;
                 --email)          PREPRINT_SEND_EMAILS="$2"; shift 2 ;;
@@ -2021,10 +2089,17 @@ EOF
 
         local source_url="${PREPRINT_SEND_FROM:-$PREPRINT_SEND_URL}"
         if [[ -n "$source_url" ]] && \
-           [[ -z "$PREPRINT_SEND_TITLE" || -z "$PREPRINT_SEND_AUTHOR" || -z "$PREPRINT_SEND_ABSTRACT" ]]; then
+           [[ -z "$PREPRINT_SEND_TITLE" || -z "$PREPRINT_SEND_AUTHOR" || -z "$PREPRINT_SEND_ABSTRACT" || ( -n "$PREPRINT_SEND_FROM" && -z "$PREPRINT_SEND_ORCIDS" ) ]]; then
             if ! __preprint_enrich_from_url "$source_url"; then
                 __log "Could not extract metadata from '$source_url'." -t warning -l preprint
             fi
+        fi
+
+        # Local-file sends (no --from source) may fall back to the target's
+        # configured ORCID iD for the first author.
+        if [[ -z "$PREPRINT_SEND_ORCIDS" && -z "$PREPRINT_SEND_FROM" ]] && \
+           ! __preprint_is_raw_payload_meta "$PREPRINT_SEND_META"; then
+            PREPRINT_SEND_ORCIDS="$(__preprint_fallback_orcid "$db")"
         fi
 
         if ! __preprint_is_raw_payload_meta "$PREPRINT_SEND_META"; then
@@ -2131,6 +2206,7 @@ EOF
             done
         fi
         printf "  %-13s %s\n" "Category:" "${PREPRINT_SEND_CATEGORY:--}"
+        [[ -n "$PREPRINT_SEND_ORCIDS" ]]    && printf "  %-13s %s\n" "ORCIDs:" "$PREPRINT_SEND_ORCIDS"
         [[ -n "$PREPRINT_SEND_MSC" ]]      && printf "  %-13s %s\n" "MSC (2020):" "$PREPRINT_SEND_MSC"
         [[ -n "$PREPRINT_SEND_KEYWORDS" ]] && printf "  %-13s %s\n" "Keywords:" "$PREPRINT_SEND_KEYWORDS"
         [[ -n "$PREPRINT_SEND_COMMENTS" ]] && printf "  %-13s %s\n" "Comments:" "$PREPRINT_SEND_COMMENTS"
@@ -2235,7 +2311,7 @@ EOF
                     update_id="$2"; shift 2 ;;
                 --id=*|--update=*)
                     update_id="${1#*=}"; shift ;;
-                -m|-t|-a|-A|-c|--meta|--title|--author|--abstract|--affiliation|--address|--email|--msc|--keywords|--comments|--comment|--changelog|--doi|--url|--journal|--type|--date|--from)
+                -m|-t|-a|-A|-c|--meta|--title|--author|--abstract|--orcid|--orcids|--affiliation|--address|--email|--msc|--keywords|--comments|--comment|--changelog|--doi|--url|--journal|--type|--date|--from)
                     passthrough+=("$1" "$2"); shift 2 ;;
                 -*=*)
                     passthrough+=("$1"); shift ;;

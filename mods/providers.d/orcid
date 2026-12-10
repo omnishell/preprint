@@ -627,15 +627,23 @@ __orcid__() {
             [[ -n "$url" ]] && payload+=",\"url\":{\"value\":\"$(__preprint_json_escape "$url")\"}"
 
             if [[ -n "$author" ]]; then
-                local contribs="" idx=0 IFS=';' a
-                for a in $author; do
+                local contribs="" idx=0 a a_orcid contrib_obj self_orcid
+                local -a author_arr=() orcid_arr=()
+                IFS=';' read -ra author_arr <<< "$author" || true
+                IFS=';' read -ra orcid_arr <<< "${PREPRINT_SEND_ORCIDS:-}" || true
+                self_orcid="$(__preprint_norm_orcid "$orcid")"
+                for (( idx=0; idx<${#author_arr[@]}; idx++ )); do
+                    a="${author_arr[$idx]}"
                     a="${a#"${a%%[![:space:]]*}"}"
                     a="${a%"${a##*[![:space:]]}"}"
                     [[ -z "$a" ]] && continue
+                    a_orcid="$(__preprint_norm_orcid "${orcid_arr[$idx]:-}")"
                     local seq="additional"
                     (( idx == 0 )) && seq="first"
-                    contribs+="${contribs:+,}{\"credit-name\":{\"value\":\"$(__preprint_json_escape "$a")\"},\"contributor-attributes\":{\"contributor-sequence\":\"${seq}\",\"contributor-role\":\"author\"}}"
-                    ((idx++))
+                    contrib_obj="{\"credit-name\":{\"value\":\"$(__preprint_json_escape "$a")\"}"
+                    [[ -n "$a_orcid" && "$a_orcid" != "$self_orcid" ]] && contrib_obj+=",\"contributor-orcid\":{\"uri\":\"https://orcid.org/${a_orcid}\",\"path\":\"${a_orcid}\",\"host\":\"orcid.org\"}"
+                    contrib_obj+=",\"contributor-attributes\":{\"contributor-sequence\":\"${seq}\",\"contributor-role\":\"author\"}}"
+                    contribs+="${contribs:+,}${contrib_obj}"
                 done
                 [[ -n "$contribs" ]] && payload+=",\"contributors\":{\"contributor\":[${contribs}]}"
             fi

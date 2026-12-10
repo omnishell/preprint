@@ -67,6 +67,7 @@ PAPER SEND / UPDATE OPTIONS ('preprint paper send' | 'preprint paper update'):
     -m, --meta <file>       Custom metadata file (YAML/Key-Value, JSON, or XML)
     -t, --title <title>     Title of the paper/work (auto-extracted if <file> is .tex)
     -a, --author <authors>  Authors separated by ';' (auto-extracted if <file> is .tex)
+    --orcid <ids>           Author ORCID iDs separated by ';' (overrides configured fallback)
     -A, --abstract <text>   Abstract or short description (auto-extracted if <file> is .tex)
     -c, --category <cat>    Domain/Category (e.g., "math-ph", "math.CT", "cs.LO")
     --msc <codes>           MSC2020 codes separated by ',' or ';' (auto-extracted from \subjclass in .tex)
@@ -213,7 +214,7 @@ EOF
         local obj="${COMP_WORDS[1]:-}"
         local sub="${COMP_WORDS[2]:-}"
         local dbs="${PREPRINT_PROVIDERS[*]}"
-        local send_flags="-d --database -p --publish -u --update --comments -m --meta -f --from -t --title -a --author -A --abstract -c --category --msc --keywords --doi --id --url --journal --type --date --dry-run -y --yes"
+        local send_flags="-d --database -p --publish -u --update --comments -m --meta -f --from -t --title -a --author --orcid --orcids -A --abstract -c --category --msc --keywords --doi --id --url --journal --type --date --dry-run -y --yes"
 
         if [[ $COMP_CWORD -eq 1 ]]; then
             COMPREPLY=( $(compgen -W "db database paper providers capabilities --help -h" -- "$cur") )

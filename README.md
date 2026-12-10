@@ -122,7 +122,8 @@ preprint paper send -d zenodo --from https://hexagonmath.org/abs/2612.00951 -p
 You can also supply credentials via environment variables:
 
 - **arXiv**: `ARXIV_PROFILE`, `ARXIV_ORCID`, `ARXIV_USER`, `ARXIV_PASS`, `ARXIV_TOKEN`
-- **Zenodo**: `ZENODO_TOKEN` (or `ZENODO_API_KEY`), `ZENODO_SANDBOX=1`
+- **Zenodo**: `ZENODO_TOKEN` (or `ZENODO_API_KEY`), `ZENODO_ORCID`, `ZENODO_SANDBOX=1`
+- **Hexagon**: `HEXAGON_TOKEN`, `HEXAGON_PROFILE`, `HEXAGON_ORCID`, `HEXAGON_API_URL`, `HEXAGON_SANDBOX=1`
 - **HAL**: `HAL_PROFILE`, `HAL_ORCID`, `HAL_USER`, `HAL_PASS`, `HAL_TOKEN`
 - **ORCID**: `ORCID_ID` (or `ORCID_PROFILE`), `ORCID_TOKEN`, `ORCID_CLIENT_ID`, `ORCID_CLIENT_SECRET`, `ORCID_REDIRECT_URI`, `ORCID_OAUTH_SCOPE`, `ORCID_SANDBOX=1`, `ORCID_INSECURE=1`
 
@@ -245,6 +246,7 @@ preprint send [<file>|-f|--from <url>] -d|--database <arxiv|zenodo|hal|orcid> \
   [-m|--meta <meta_file>] \
   [-t|--title <title>] \
   [-a|--author "Last, First; Last2, First2"] \
+  [--orcid "0000-...;0000-..."] \
   [-A|--abstract <abstract_text>] \
   [-c|--category <category>] \
   [--doi <doi>] \
@@ -278,6 +280,26 @@ preprint paper transfer --from zenodo --to orcid --all --include-drafts \
 
 Use `preprint db providers` to see which providers support deposit, update, publish, removal, source fetching, and authentication.
 
+HAL's SWORD API does not support draft staging (`In-Progress`). Sends and
+transfers to HAL are submitted directly to HAL's validation workflow, so
+`-p/--publish` does not apply to HAL.
+
+When the source record exposes author ORCID iDs (Hexagon Math, Zenodo, and
+Crossref DOI records do), transfers forward them to the target provider. For
+example, a Hexagon paper sent to Zenodo keeps each author's `orcid` in the
+Zenodo creator metadata; HAL receives `<idno type="ORCID">` per author.
+
+For local-file sends with no source metadata, Zenodo, HAL, and Hexagon can use
+a fallback ORCID iD stored for the target; it is attached to the first author:
+
+```bash
+preprint db set zenodo --orcid 0000-0002-1825-0097
+preprint send paper.pdf -d zenodo -m paper.meta
+```
+
+Passing `--orcid` directly to `send` (a semicolon-separated list aligned with
+`--author`) overrides the configured fallback.
+
 `--dry-run` can also be used directly with `send`:
 
 ```bash
@@ -292,6 +314,7 @@ Instead of passing every flag on the command line, you can provide a `key: value
 ```yaml
 title: Optimal Bounds for Distributed Consensus
 authors: Doe, Jane; Smith, John
+orcid: 0000-0002-1825-0097;0000-0003-3717-6774
 abstract: We present a tight lower bound...
 category: cs.DC
 doi: 10.5281/zenodo.1234567

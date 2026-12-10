@@ -145,16 +145,63 @@ __zenodo__() {
                 if (chunk ~ /"submitted"[ \t]*:[ \t]*false/) return 1
                 return 0
             }
-            function get_creators_sep(chunk, sep,    s, out, name_pat, m) {
+            function get_creator_objects(chunk, objs,    s, arr_start, len, i, c, in_str, esc, arr_depth, obj_depth, start_pos, n) {
+                n = 0
+                if (!match(chunk, /"creators"[ \t]*:[ \t]*\[/)) return 0
+                arr_start = RSTART + RLENGTH - 1
+                len = length(chunk)
+                in_str = 0; esc = 0; arr_depth = 0; obj_depth = 0; start_pos = 0
+                for (i = arr_start; i <= len; i++) {
+                    c = substr(chunk, i, 1)
+                    if (in_str) {
+                        if (esc) { esc = 0 }
+                        else if (c == "\\") { esc = 1 }
+                        else if (c == "\"") { in_str = 0 }
+                        continue
+                    }
+                    if (c == "\"") { in_str = 1; continue }
+                    if (c == "[") {
+                        arr_depth++
+                    } else if (c == "]") {
+                        arr_depth--
+                        if (arr_depth <= 0) break
+                    } else if (c == "{") {
+                        if (arr_depth == 1 && obj_depth == 0) start_pos = i
+                        obj_depth++
+                    } else if (c == "}") {
+                        if (obj_depth > 0) obj_depth--
+                        if (arr_depth == 1 && obj_depth == 0 && start_pos > 0) {
+                            objs[++n] = substr(chunk, start_pos, i - start_pos + 1)
+                            start_pos = 0
+                        }
+                    }
+                }
+                return n
+            }
+            function get_creators_sep(chunk, sep,    n, i, objs, m, oid, out, count, given, family) {
                 out = ""
-                if (match(chunk, /"creators"[ \t]*:[ \t]*\[[^\]]*\]/)) {
-                    s = substr(chunk, RSTART, RLENGTH)
-                    name_pat = "\"name\"[ \t]*:[ \t]*\"(\\\\.|[^\"\\\\])*\""
-                    while (match(s, name_pat)) {
-                        m = substr(s, RSTART, RLENGTH)
-                        s = substr(s, RSTART + RLENGTH)
-                        sub(/^"name"[ \t]*:[ \t]*"/, "", m); sub(/"$/, "", m)
-                        out = (out == "" ? unesc(m) : out sep unesc(m))
+                creator_orcids = ""
+                count = 0
+                n = get_creator_objects(chunk, objs)
+                for (i = 1; i <= n; i++) {
+                    m = get_str(objs[i], "name")
+                    if (m == "") {
+                        given = get_str(objs[i], "given_name")
+                        family = get_str(objs[i], "family_name")
+                        if (given != "" || family != "") m = (given != "" && family != "" ? given " " family : (given != "" ? given : family))
+                    }
+                    if (m == "") continue
+                    oid = ""
+                    if (match(objs[i], /[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9Xx]/)) {
+                        oid = substr(objs[i], RSTART, RLENGTH)
+                    }
+                    count++
+                    if (count == 1) {
+                        out = m
+                        creator_orcids = oid
+                    } else {
+                        out = out sep m
+                        creator_orcids = creator_orcids ";" oid
                     }
                 }
                 return out
@@ -213,6 +260,7 @@ __zenodo__() {
                     if (id == "") exit 1
                     title = get_str(raw, "title"); if (title == "") title = "Untitled"
                     authors = get_creators_sep(raw, "; ")
+                    orcids = creator_orcids
                     pub = get_str(raw, "publication_date")
                     if (pub == "") pub = substr(get_str(raw, "created"), 1, 10)
                     doi = get_str(raw, "doi")
@@ -231,7 +279,7 @@ __zenodo__() {
                     else if (rtype == "software") t = "software"
                     else t = (rtype == "" ? "preprint" : "other")
                     journal = get_str(raw, "journal_title")
-                    printf "title\t%s\nauthors\t%s\nabstract\t%s\ndate\t%s\ndoi\t%s\nurl\t%s\ntype\t%s\njournal\t%s\n", title, authors, get_str(raw, "description"), pub, doi, html, t, journal
+                    printf "title\t%s\nauthors\t%s\nabstract\t%s\ndate\t%s\ndoi\t%s\nurl\t%s\ntype\t%s\njournal\t%s\norcids\t%s\n", title, authors, get_str(raw, "description"), pub, doi, html, t, journal, orcids
                     exit 0
                 }
                 if (mode == "detailed") {
@@ -250,8 +298,9 @@ __zenodo__() {
                     if (html == "") html = "N/A"
                     desc = get_str(raw, "description")
                     creators = get_creators(raw)
+                    orcids = creator_orcids; if (orcids == "") orcids = "N/A"
                     st = (is_draft(raw) ? "DRAFT" : "PUBLISHED")
-                    printf "ID:          %s\nStatus:      %s\nDOI:         %s\nTitle:       %s\nPublished:   %s\nAuthors:     %s\nURL:         %s\nDescription:\n  %s\n", id, st, doi, title, pub, creators, html, desc
+                    printf "ID:          %s\nStatus:      %s\nDOI:         %s\nTitle:       %s\nPublished:   %s\nAuthors:     %s\nORCIDs:      %s\nURL:         %s\nDescription:\n  %s\n", id, st, doi, title, pub, creators, orcids, html, desc
                     exit 0
                 }
                 n = split(raw, recs, /"created"[ \t]*:/)
@@ -546,15 +595,20 @@ __zenodo__() {
             esc_doi=$(__preprint_json_escape "$doi")
             esc_date=$(__preprint_json_escape "$pub_date")
 
-            local saved_ifs="$IFS"
-            local IFS=';' a
-            for a in $author; do
+            local -a author_arr=() orcid_arr=()
+            local a a_orcid ai
+            IFS=';' read -ra author_arr <<< "$author" || true
+            IFS=';' read -ra orcid_arr <<< "${PREPRINT_SEND_ORCIDS:-}" || true
+            for (( ai=0; ai<${#author_arr[@]}; ai++ )); do
+                a="${author_arr[$ai]}"
                 a="${a#"${a%%[![:space:]]*}"}"
                 a="${a%"${a##*[![:space:]]}"}"
                 [[ -z "$a" ]] && continue
-                creators_json+="${creators_json:+,}{\"name\":\"$(__preprint_json_escape "$a")\"}"
+                a_orcid="$(__preprint_norm_orcid "${orcid_arr[$ai]:-}")"
+                creators_json+="${creators_json:+,}{\"name\":\"$(__preprint_json_escape "$a")\""
+                [[ -n "$a_orcid" ]] && creators_json+=",\"orcid\":\"${a_orcid}\""
+                creators_json+="}"
             done
-            IFS="$saved_ifs"
 
             local doi_field="" date_field=""
             [[ -n "$esc_doi" ]] && doi_field=",\"doi\":\"${esc_doi}\""
