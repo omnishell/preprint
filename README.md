@@ -285,6 +285,8 @@ transfers to HAL are submitted directly to HAL's validation workflow, so
 `-p/--publish` does not apply to HAL. HAL also requires at least one affiliated
 author: `preprint` uses `--affiliation`/metadata `affiliation` when provided,
 and otherwise resolves the first available author ORCID's current employment.
+Affiliation names are resolved to registered HAL/AURéHAL structure IDs before
+submission.
 
 When the source record exposes author ORCID iDs (Hexagon Math, Zenodo, and
 Crossref DOI records do), transfers forward them to the target provider. For

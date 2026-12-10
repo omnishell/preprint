@@ -52,6 +52,52 @@ __hal__() {
         ' <<< "$resp"
     }
 
+    # Resolves an affiliation name to an existing HAL/AURéHAL structure.
+    # Returns "<docid>\t<type>\t<status>" for an exact case-insensitive match.
+    __preprint_hal_structure_info() {
+        local name="$1" enc resp
+        [[ -z "$name" ]] && return 1
+        enc=$(__preprint_urlencode "$name")
+        resp=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+            "https://api.archives-ouvertes.fr/ref/structure/?q=${enc}&fl=docid,label_s,name_s,type_s,valid_s&wt=xml&rows=10" 2>/dev/null) || return 1
+        [[ -n "$resp" ]] || return 1
+        printf '%s\n' "$resp" | LC_ALL=C awk -v target="$name" '
+            function unesc(s) {
+                gsub(/&lt;/, "<", s); gsub(/&gt;/, ">", s); gsub(/&amp;/, "\\&", s)
+                gsub(/&quot;/, "\"", s); gsub(/&apos;/, "\x27", s)
+                return s
+            }
+            function field(line, key,    s) {
+                if (match(line, "<str name=\"" key "\">[^<]*</str>")) {
+                    s = substr(line, RSTART, RLENGTH)
+                    sub(/^<str[^>]*>/, "", s)
+                    sub(/<\/str>$/, "", s)
+                    return unesc(s)
+                }
+                return ""
+            }
+            /<doc>/ { in_doc = 1; docid = ""; label = ""; nm = ""; type = ""; valid = ""; next }
+            in_doc {
+                if ($0 ~ /<str name="docid">/)      docid = field($0, "docid")
+                else if ($0 ~ /<str name="label_s">/) label = field($0, "label_s")
+                else if ($0 ~ /<str name="name_s">/)  nm = field($0, "name_s")
+                else if ($0 ~ /<str name="type_s">/)  type = field($0, "type_s")
+                else if ($0 ~ /<str name="valid_s">/) valid = field($0, "valid_s")
+            }
+            /<\/doc>/ {
+                if (in_doc) {
+                    if (tolower(label) == tolower(target) || tolower(nm) == tolower(target)) {
+                        print docid "\t" type "\t" valid
+                        found = 1
+                        exit
+                    }
+                }
+                in_doc = 0; next
+            }
+            END { if (!found) exit 1 }
+        '
+    }
+
     __preprint_parse_hal_xml() {
         local mode="${1:-compact}"
         LC_ALL=C awk -v mode="$mode" '
@@ -441,7 +487,7 @@ __hal__() {
         IFS=';' read -ra author_arr <<< "$author" || true
         IFS=';' read -ra orcid_arr <<< "${PREPRINT_SEND_ORCIDS:-}" || true
         IFS=';' read -ra aff_arr <<< "$affiliations" || true
-        local -A aff_struct_ids=()
+        local -A aff_struct_ids=() declared_structs=()
         local structs_xml="" back_xml="" aff_struct_count=0 have_aff=0
         local a idx a_orcid a_aff
         for (( idx=0; idx<${#author_arr[@]}; idx++ )); do
@@ -488,12 +534,29 @@ __hal__() {
             fi
             [[ -n "$a_orcid" ]] && author_ids+="<idno type=\"ORCID\">https://orcid.org/$(__preprint_xml_escape "$a_orcid")</idno>"
             if [[ -n "$a_aff" ]]; then
-                local aff_id="${aff_struct_ids[$a_aff]:-}"
-                if [[ -z "$aff_id" ]]; then
-                    ((aff_struct_count++))
-                    aff_id="localStruct-${aff_struct_count}"
-                    aff_struct_ids["$a_aff"]="$aff_id"
-                    structs_xml+="        <org type=\"laboratory\" xml:id=\"${aff_id}\"><orgName>$(__preprint_xml_escape "$a_aff")</orgName></org>"$'\n'
+                local aff_id="" aff_type="" aff_status="" struct_info=""
+                struct_info="$(__preprint_hal_structure_info "$a_aff" 2>/dev/null)"
+                if [[ -n "$struct_info" ]]; then
+                    local rest="${struct_info#*$'\t'}"
+                    aff_id="struct-${struct_info%%$'\t'*}"
+                    aff_type="${rest%%$'\t'*}"
+                    [[ "$rest" == *$'\t'* ]] && aff_status="${rest#*$'\t'}"
+                    [[ -z "$aff_type" ]] && aff_type="laboratory"
+                    [[ "$aff_status" == "VALID" ]] && aff_status=""
+                    if [[ -z "${declared_structs[$aff_id]:-}" ]]; then
+                        declared_structs["$aff_id"]=1
+                        local org_attrs="type=\"$(__preprint_xml_escape "$aff_type")\" xml:id=\"${aff_id}\""
+                        [[ -n "$aff_status" ]] && org_attrs+=" status=\"$(__preprint_xml_escape "$aff_status")\""
+                        structs_xml+="        <org ${org_attrs}/>"$'\n'
+                    fi
+                else
+                    aff_id="${aff_struct_ids[$a_aff]:-}"
+                    if [[ -z "$aff_id" ]]; then
+                        ((aff_struct_count++))
+                        aff_id="localStruct-${aff_struct_count}"
+                        aff_struct_ids["$a_aff"]="$aff_id"
+                        structs_xml+="        <org type=\"laboratory\" xml:id=\"${aff_id}\"><orgName>$(__preprint_xml_escape "$a_aff")</orgName></org>"$'\n'
+                    fi
                 fi
                 author_ids+="<affiliation ref=\"#${aff_id}\"/>"
                 have_aff=1
@@ -501,7 +564,7 @@ __hal__() {
             authors_xml+="              <author role=\"aut\"><persName>${forename_xml}<surname>$(__preprint_xml_escape "$last")</surname></persName>${author_ids}</author>"$'\n'
         done
 
-        if (( raw_meta == 0 && aff_struct_count == 0 )); then
+        if (( raw_meta == 0 && have_aff == 0 )); then
             __log "HAL requires at least one author affiliation. Pass --affiliation \"Institution\" or add a public employment entry to the author's ORCID record." -t error -l preprint
             return 1
         fi
