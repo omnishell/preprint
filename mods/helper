@@ -2383,6 +2383,7 @@ EOF
     __preprint_paper_transfer() {
         local source="" target="" all=0 include_drafts=0 limit=0 filter=""
         local category="" publish=0 dry_run=0 auto_yes=0
+        local affiliation=""
         local -a ids=()
 
         while [[ $# -gt 0 ]]; do
@@ -2401,6 +2402,8 @@ EOF
                 --filter=*)       filter="${1#*=}"; shift ;;
                 -c|--category)    category="$2"; shift 2 ;;
                 --category=*)     category="${1#*=}"; shift ;;
+                --affiliation)    affiliation="$2"; shift 2 ;;
+                --affiliation=*)  affiliation="${1#*=}"; shift ;;
                 -p|--publish)     publish=1; shift ;;
                 --dry-run)        dry_run=1; shift ;;
                 -y|--yes)         auto_yes=1; shift ;;
@@ -2419,6 +2422,7 @@ OPTIONS:
     --limit <N>           Limit the number of entries
     --filter <regex>      Filter source listing lines
     -c, --category <cat>  Target category (when required)
+    --affiliation <text>  Author affiliations, ';'-separated and aligned with authors
     -p, --publish         Publish after staging
     --dry-run             Show the plan without writing anything
     -y, --yes             Skip the batch confirmation prompt
@@ -2520,6 +2524,7 @@ EOF
         echo "  Target:  $target"
         echo "  Entries: $total"
         [[ -n "$category" ]] && echo "  Category: $category"
+        [[ -n "$affiliation" ]] && echo "  Affiliation: $affiliation"
         (( publish == 1 )) && echo "  Publish: yes"
         (( dry_run == 1 )) && echo "  Mode:    dry run (no changes)"
 
@@ -2550,6 +2555,7 @@ EOF
             __log "[$idx/$total] Transferring $source:$id -> $target" -t info -l preprint
             send_args=(-d "$target" -f "$source_url" -y)
             [[ -n "$category" ]] && send_args+=(-c "$category")
+            [[ -n "$affiliation" ]] && send_args+=(--affiliation "$affiliation")
             (( publish == 1 )) && send_args+=(-p)
             (( dry_run == 1 )) && send_args+=(--dry-run)
             if __preprint_paper_send "${send_args[@]}"; then

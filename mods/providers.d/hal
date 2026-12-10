@@ -29,6 +29,29 @@ __hal__() {
         echo "${url%/hal}"
     }
 
+    # HAL requires at least one author affiliation. Source providers often only
+    # expose ORCID iDs, so resolve the current employer from ORCID when needed.
+    __preprint_hal_orcid_affiliation() {
+        local orcid="$1" resp
+        [[ -z "$orcid" ]] && return 1
+        resp=$(curl -fsSL --connect-timeout 5 --max-time 15 \
+            -H "Accept: application/vnd.orcid+xml" \
+            "https://pub.orcid.org/v3.0/${orcid}/employments" 2>/dev/null) || return 1
+        [[ -n "$resp" ]] || return 1
+        LC_ALL=C awk '
+            { raw = raw $0 "\n" }
+            END {
+                if (match(raw, /<common:organization[^>]*>[[:space:]]*<common:name[^>]*>[^<]+<\/common:name>/)) {
+                    s = substr(raw, RSTART, RLENGTH)
+                    sub(/^.*<common:name[^>]*>/, "", s)
+                    sub(/<\/common:name>.*$/, "", s)
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+                    if (s != "") print s
+                }
+            }
+        ' <<< "$resp"
+    }
+
     __preprint_parse_hal_xml() {
         local mode="${1:-compact}"
         LC_ALL=C awk -v mode="$mode" '
@@ -349,6 +372,9 @@ __hal__() {
         local doi="$PREPRINT_SEND_DOI" pub_date="$PREPRINT_SEND_DATE"
         local comments="${PREPRINT_SEND_COMMENTS:-}" keywords="${PREPRINT_SEND_KEYWORDS:-}"
         local work_type="${PREPRINT_SEND_TYPE:-preprint}"
+        local affiliations="${PREPRINT_SEND_AFFILIATIONS:-}"
+        local raw_meta=0
+        __preprint_is_raw_payload_meta "$meta" && raw_meta=1
 
         local user pass token sword_url sword_root idhal orcid
         user="${HAL_USER:-$(__preprint_get_conf hal user)}"
@@ -411,10 +437,13 @@ __hal__() {
             [[ -n "$kw_terms" ]] && kw_xml=$'<keywords scheme="author">\n'"${kw_terms%$'\n'}"$'\n              </keywords>'
         fi
 
-        local -a author_arr=() orcid_arr=()
+        local -a author_arr=() orcid_arr=() aff_arr=()
         IFS=';' read -ra author_arr <<< "$author" || true
         IFS=';' read -ra orcid_arr <<< "${PREPRINT_SEND_ORCIDS:-}" || true
-        local a idx a_orcid
+        IFS=';' read -ra aff_arr <<< "$affiliations" || true
+        local -A aff_struct_ids=()
+        local structs_xml="" back_xml="" aff_struct_count=0 have_aff=0
+        local a idx a_orcid a_aff
         for (( idx=0; idx<${#author_arr[@]}; idx++ )); do
             a="${author_arr[$idx]}"
             a="${a#"${a%%[![:space:]]*}"}"
@@ -429,15 +458,60 @@ __hal__() {
                 first="${a% *}"
                 last="${a##* }"
             fi
+
+            # HAL reads forenames by type; a bare <forename> is treated as empty.
+            local first_name="$first" middle_names="" forename_xml=""
+            if [[ -n "$first_name" && "$first_name" == *" "* ]]; then
+                local -a given_parts=()
+                IFS=' ' read -ra given_parts <<< "$first_name"
+                first_name="${given_parts[0]}"
+                middle_names="${given_parts[*]:1}"
+            elif [[ -z "$first_name" ]]; then
+                # Mononym: HAL requires both a forename and a surname.
+                first_name="$last"
+            fi
+            [[ -n "$first_name" ]] && forename_xml+="<forename type=\"first\">$(__preprint_xml_escape "$first_name")</forename>"
+            [[ -n "$middle_names" ]] && forename_xml+="<forename type=\"middle\">$(__preprint_xml_escape "$middle_names")</forename>"
+
             a_orcid="$(__preprint_norm_orcid "${orcid_arr[$idx]:-}")"
+            a_aff="${aff_arr[$idx]:-}"
+            a_aff="${a_aff#"${a_aff%%[![:space:]]*}"}"
+            a_aff="${a_aff%"${a_aff##*[![:space:]]}"}"
+            if [[ -z "$a_aff" && "$have_aff" -eq 0 && -n "$a_orcid" && "$raw_meta" -eq 0 ]]; then
+                a_aff="$(__preprint_hal_orcid_affiliation "$a_orcid" 2>/dev/null)"
+            fi
+
             local author_ids=""
             if (( idx == 0 )); then
                 [[ -n "$idhal" ]] && author_ids+="<idno type=\"idhal\" notation=\"string\">$(__preprint_xml_escape "$idhal")</idno>"
                 [[ -z "$a_orcid" && -n "$orcid" && -z "${PREPRINT_SEND_FROM:-}" ]] && a_orcid="$(__preprint_norm_orcid "$orcid")"
             fi
             [[ -n "$a_orcid" ]] && author_ids+="<idno type=\"ORCID\">https://orcid.org/$(__preprint_xml_escape "$a_orcid")</idno>"
-            authors_xml+="              <author role=\"aut\"><persName><forename>$(__preprint_xml_escape "$first")</forename><surname>$(__preprint_xml_escape "$last")</surname></persName>${author_ids}</author>"$'\n'
+            if [[ -n "$a_aff" ]]; then
+                local aff_id="${aff_struct_ids[$a_aff]:-}"
+                if [[ -z "$aff_id" ]]; then
+                    ((aff_struct_count++))
+                    aff_id="localStruct-${aff_struct_count}"
+                    aff_struct_ids["$a_aff"]="$aff_id"
+                    structs_xml+="        <org type=\"laboratory\" xml:id=\"${aff_id}\"><orgName>$(__preprint_xml_escape "$a_aff")</orgName></org>"$'\n'
+                fi
+                author_ids+="<affiliation ref=\"#${aff_id}\"/>"
+                have_aff=1
+            fi
+            authors_xml+="              <author role=\"aut\"><persName>${forename_xml}<surname>$(__preprint_xml_escape "$last")</surname></persName>${author_ids}</author>"$'\n'
         done
+
+        if (( raw_meta == 0 && aff_struct_count == 0 )); then
+            __log "HAL requires at least one author affiliation. Pass --affiliation \"Institution\" or add a public employment entry to the author's ORCID record." -t error -l preprint
+            return 1
+        fi
+        if [[ -n "$structs_xml" ]]; then
+            back_xml="    <back>
+      <listOrg type=\"structures\">
+${structs_xml%$'\n'}
+      </listOrg>
+    </back>"
+        fi
 
         [[ -n "$doi" ]] && idno_xml+="              <idno type=\"doi\">$(__preprint_xml_escape "$doi")</idno>"$'\n'
         [[ -n "${PREPRINT_SEND_EXT_IDS[arxiv]:-}" ]] && idno_xml+="              <idno type=\"arXiv\">$(__preprint_xml_escape "${PREPRINT_SEND_EXT_IDS[arxiv]}")</idno>"$'\n'
@@ -507,6 +581,7 @@ ${idno_xml%$'\n'}
         </biblFull>
       </listBibl>
     </body>
+${back_xml}
   </text>
 </TEI>
 EOF
