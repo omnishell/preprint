@@ -520,6 +520,27 @@ EOF
             fi
         fi
 
+        # HAL expects Content-Disposition to name the XML description inside
+        # the package (e.g. meta.xml), not the package filename itself.
+        local content_disposition_name
+        if [[ "$content_type" == "application/zip" ]]; then
+            content_disposition_name=$(unzip -Z1 "$upload_file" 2>/dev/null | LC_ALL=C awk '
+                {
+                    n = split($0, parts, "/")
+                    name = parts[n]
+                    if (name ~ /^[A-Za-z0-9_-]+\.xml$/) { print name; exit }
+                }
+            ')
+            if [[ -z "$content_disposition_name" ]]; then
+                __log "HAL ZIP package '$upload_file' has no XML description matching [A-Za-z0-9_-]+.xml." -t error -l preprint
+                [[ -n "$tmp_dir" ]] && rm -rf "$tmp_dir"
+                return 1
+            fi
+        else
+            content_disposition_name="$(basename "$upload_file")"
+            [[ "$content_disposition_name" =~ ^[A-Za-z0-9_-]+\.xml$ ]] || content_disposition_name="meta.xml"
+        fi
+
         local http_method="POST"
         local target_iri="$sword_url"
 
@@ -535,7 +556,7 @@ EOF
         local resp http_code
         resp=$(curl -sS -w "\n%{http_code}" -X "$http_method" "${auth_args[@]}" \
             -H "Content-Type: ${content_type}" \
-            -H "Content-Disposition: attachment; filename=$(basename "$upload_file")" \
+            -H "Content-Disposition: attachment; filename=${content_disposition_name}" \
             -H "Packaging: ${packaging}" \
             --data-binary @"$upload_file" \
             "$target_iri" 2>&1)
