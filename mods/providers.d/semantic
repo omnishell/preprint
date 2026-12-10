@@ -5,6 +5,12 @@ __semantic__() {
         --aliases "s2,semanticscholar,semantic-scholar,semantic" \
         --pagination "offset" \
         --requires-file "false" \
+        --deposit "false" \
+        --update "false" \
+        --publish "false" \
+        --remove "false" \
+        --source-kind "none" \
+        --auth "none" \
         --desc "Semantic Scholar Academic Graph API (search, author profile works, OA PDFs)"
 
     __preprint_semantic_cache_file() {

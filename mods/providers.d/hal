@@ -5,6 +5,12 @@ __hal__() {
         --pagination "offset" \
         --requires-file "false" \
         --requires-category "true" \
+        --deposit "true" \
+        --update "true" \
+        --publish "true" \
+        --remove "true" \
+        --source-kind "pdf" \
+        --auth "basic,token" \
         --desc "HAL Open Archive (stage drafts/revisions via send/update, finalize via publish)"
 
     __preprint_hal_sword_url() {
@@ -252,6 +258,50 @@ __hal__() {
         fi
         local hal_fl="halId_s,version_i,title_s,authFullName_s,abstract_s,domain_s,producedDate_s,publicationDate_s,submittedDate_s,submittedDate_tdate,publicationDateY_i,doiId_s,arxivId_s,submitType_s,uri_s,fileMain_s,files_s"
         curl -sSL "https://api.archives-ouvertes.fr/search/?q=halId_s:${base_id}&fl=${hal_fl}&wt=xml" | __preprint_parse_hal_xml "detailed" || echo "No entry found in HAL."
+    }
+
+    __preprint_provider_hal_record_url() {
+        local id="${1#hal:}"
+        [[ -z "$id" ]] && return 1
+        echo "https://hal.science/${id}"
+    }
+
+    __preprint_provider_hal_fetch_source() {
+        local url="$1" dest="$2" id=""
+        [[ -z "$url" || -z "$dest" ]] && return 1
+        case "$url" in
+            *hal.science/*)              id="${url#*hal.science/}" ;;
+            *hal.archives-ouvertes.fr/*) id="${url#*hal.archives-ouvertes.fr/}" ;;
+            *) return 1 ;;
+        esac
+        id="${id%%[?#]*}"
+        id="${id%/}"
+        id="${id%%/*}"
+        [[ "$id" =~ ^[a-z]+-[0-9]+v?[0-9]*$ ]] || return 1
+        local base_id="${id%v[0-9]*}"
+
+        local json source_url
+        json=$(curl -fsSL --connect-timeout 5 --max-time 20 \
+            "https://api.archives-ouvertes.fr/search/?q=halId_s:${base_id}&fl=files_s&wt=json" 2>/dev/null)
+        [[ -z "$json" ]] && return 1
+        source_url=$(LC_ALL=C awk '
+            { raw = raw $0 "\n" }
+            END {
+                s = raw
+                while (match(s, /"https?:\/\/[^"]+\.zip"/)) {
+                    u = substr(s, RSTART + 1, RLENGTH - 2)
+                    print u; exit
+                }
+            }
+        ' <<< "$json")
+        [[ -z "$source_url" ]] && return 1
+
+        if curl -fsSL --connect-timeout 5 --max-time 60 "$source_url" -o "$dest" 2>/dev/null && \
+           [[ -s "$dest" ]] && unzip -tq "$dest" >/dev/null 2>&1; then
+            return 0
+        fi
+        rm -f "$dest"
+        return 1
     }
 
     __preprint_provider_hal_resolve_url() {

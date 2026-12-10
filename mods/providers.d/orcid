@@ -4,6 +4,12 @@ __orcid__() {
     __preprint_register_provider "orcid" \
         --pagination "offset" \
         --requires-file "false" \
+        --deposit "true" \
+        --update "true" \
+        --publish "false" \
+        --remove "true" \
+        --source-kind "none" \
+        --auth "oauth,token" \
         --desc "ORCID Researcher Registry (v3.0 Public & Member API: list/send/update/drop works)"
 
     __preprint_orcid_base_url() {
@@ -24,6 +30,195 @@ __orcid__() {
         else
             echo "https://api.orcid.org/v3.0"
         fi
+    }
+
+    __preprint_orcid_oauth_base() {
+        local sb
+        sb="$(__preprint_get_conf orcid sandbox)"
+        if [[ "$sb" == "true" || "${ORCID_SANDBOX:-0}" == "1" ]]; then
+            echo "https://sandbox.orcid.org"
+        else
+            echo "https://orcid.org"
+        fi
+    }
+
+    __preprint_orcid_client_id() {
+        printf '%s' "${ORCID_CLIENT_ID:-$(__preprint_get_conf orcid client_id)}"
+    }
+
+    __preprint_orcid_client_secret() {
+        printf '%s' "${ORCID_CLIENT_SECRET:-$(__preprint_get_conf orcid client_secret)}"
+    }
+
+    __preprint_orcid_redirect_uri() {
+        local uri="${ORCID_REDIRECT_URI:-$(__preprint_get_conf orcid redirect_uri)}"
+        [[ -z "$uri" ]] && uri="${ORCID_REDIRECT_URI:-https://developers.google.com/oauthplayground}"
+        printf '%s' "$uri"
+    }
+
+    __preprint_orcid_json_str() {
+        local json="$1" key="$2"
+        LC_ALL=C awk -v key="$key" '
+            function unesc(s) {
+                gsub(/\\"/, "\"", s); gsub(/\\\\/, "\\", s)
+                gsub(/\\n/, " ", s); gsub(/\\r/, " ", s); gsub(/\\t/, " ", s)
+                return s
+            }
+            { raw = raw $0 "\n" }
+            END {
+                pat = "\"" key "\"[ \t]*:[ \t]*\""
+                if (match(raw, pat "(\\\\.|[^\"\\\\])*\"")) {
+                    s = substr(raw, RSTART, RLENGTH)
+                    sub("^" pat, "", s); sub(/"$/, "", s)
+                    print unesc(s)
+                }
+            }
+        ' <<< "$json"
+    }
+
+    # Requests an OAuth token and exposes the result through ORCID_OAUTH_*
+    # variables. Use grant_type "authorization_code" or "refresh_token".
+    __preprint_orcid_token_request() {
+        local grant="$1" credential="${2:-}" redirect="${3:-}"
+        ORCID_OAUTH_ACCESS_TOKEN=""
+        ORCID_OAUTH_REFRESH_TOKEN=""
+        ORCID_OAUTH_ORCID=""
+        ORCID_OAUTH_SCOPE=""
+        ORCID_OAUTH_ERROR=""
+
+        local client_id client_secret oauth_base
+        client_id="$(__preprint_orcid_client_id)"
+        client_secret="$(__preprint_orcid_client_secret)"
+        oauth_base="$(__preprint_orcid_oauth_base)"
+        if [[ -z "$client_id" || -z "$client_secret" ]]; then
+            ORCID_OAUTH_ERROR="ORCID client ID and client secret are required."
+            return 1
+        fi
+
+        local -a data=(--data-urlencode "client_id=${client_id}"
+            --data-urlencode "client_secret=${client_secret}"
+            --data-urlencode "grant_type=${grant}")
+        if [[ "$grant" == "refresh_token" ]]; then
+            data+=(--data-urlencode "refresh_token=${credential}")
+        else
+            data+=(--data-urlencode "code=${credential}")
+            [[ -n "$redirect" ]] && data+=(--data-urlencode "redirect_uri=${redirect}")
+        fi
+
+        local resp http_code body
+        local -a curl_extra=()
+        [[ "${ORCID_INSECURE:-0}" == "1" ]] && curl_extra=(-k)
+        resp=$(curl -sS -L "${curl_extra[@]}" -w "\n%{http_code}" -X POST \
+            -H "Accept: application/json" \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            "${data[@]}" "${oauth_base}/oauth/token" 2>&1)
+        http_code="${resp##*$'\n'}"
+        body="${resp%$'\n'*}"
+
+        if [[ ! "$http_code" =~ ^20[0-9]$ ]]; then
+            ORCID_OAUTH_ERROR="$(__preprint_orcid_json_str "$body" error_description)"
+            [[ -z "$ORCID_OAUTH_ERROR" ]] && ORCID_OAUTH_ERROR="$(__preprint_orcid_json_str "$body" error)"
+            [[ -z "$ORCID_OAUTH_ERROR" ]] && ORCID_OAUTH_ERROR="ORCID OAuth request failed (HTTP ${http_code})."
+            return 1
+        fi
+
+        ORCID_OAUTH_ACCESS_TOKEN="$(__preprint_orcid_json_str "$body" access_token)"
+        ORCID_OAUTH_REFRESH_TOKEN="$(__preprint_orcid_json_str "$body" refresh_token)"
+        ORCID_OAUTH_ORCID="$(__preprint_orcid_json_str "$body" orcid)"
+        ORCID_OAUTH_SCOPE="$(__preprint_orcid_json_str "$body" scope)"
+        if [[ -z "$ORCID_OAUTH_ACCESS_TOKEN" ]]; then
+            ORCID_OAUTH_ERROR="ORCID OAuth response did not contain an access token."
+            return 1
+        fi
+        return 0
+    }
+
+    __preprint_orcid_store_oauth_token() {
+        local access="$1" refresh="${2:-}" orcid_id="${3:-}" scope="${4:-}"
+        local -a args=(--token "$access")
+        [[ -n "$refresh" ]] && args+=(--refresh-token "$refresh")
+        [[ -n "$scope" ]] && args+=(--scope "$scope")
+        if [[ -n "$orcid_id" ]]; then
+            args+=(--orcid "$orcid_id")
+            local profile
+            profile="$(__preprint_get_conf orcid profile)"
+            [[ -z "$profile" ]] && args+=(--profile "$orcid_id")
+        fi
+        __preprint_conf_set -d orcid "${args[@]}"
+    }
+
+    __preprint_orcid_refresh_access_token() {
+        local refresh
+        refresh="$(__preprint_get_conf orcid refresh_token)"
+        [[ -z "$refresh" ]] && return 1
+        __preprint_orcid_token_request "refresh_token" "$refresh" || return 1
+        local new_refresh="${ORCID_OAUTH_REFRESH_TOKEN:-$refresh}"
+        __preprint_orcid_store_oauth_token "$ORCID_OAUTH_ACCESS_TOKEN" "$new_refresh" "" "$ORCID_OAUTH_SCOPE" >/dev/null 2>&1
+        printf '%s' "$ORCID_OAUTH_ACCESS_TOKEN"
+    }
+
+    __preprint_orcid_ensure_token() {
+        local token="${ORCID_TOKEN:-$(__preprint_get_conf orcid token)}"
+        if [[ -z "$token" ]]; then
+            token="$(__preprint_orcid_refresh_access_token)" || true
+        fi
+        printf '%s' "$token"
+    }
+
+    __preprint_provider_orcid_auth() {
+        local scope_override="${1:-}"
+        local client_id client_secret redirect oauth_base scope auth_url input code
+        client_id="$(__preprint_orcid_client_id)"
+        client_secret="$(__preprint_orcid_client_secret)"
+        redirect="$(__preprint_orcid_redirect_uri)"
+        oauth_base="$(__preprint_orcid_oauth_base)"
+        scope="${scope_override:-${ORCID_OAUTH_SCOPE:-$(__preprint_get_conf orcid oauth_scope)}}"
+        [[ -z "$scope" ]] && scope="/authenticate"
+
+        if [[ -z "$client_id" || -z "$client_secret" ]]; then
+            __log "ORCID client ID and client secret required. Run: preprint db set orcid --client-id <ID> --client-secret <SECRET>" -t error -l preprint
+            return 1
+        fi
+
+        auth_url="${oauth_base}/oauth/authorize?client_id=$(__preprint_urlencode "$client_id")&response_type=code&scope=${scope// /%20}&redirect_uri=$(__preprint_urlencode "$redirect")"
+
+        __log "Requesting ORCID OAuth scope(s): ${scope}" -t info -l preprint
+        echo "Open this URL in your browser, sign in to ORCID, and authorize the application:"
+        echo ""
+        echo "$auth_url"
+        echo ""
+        echo "After authorizing, paste the full redirected URL or just the authorization code."
+
+        input=""
+        if [[ -t 0 && -t 1 ]]; then
+            read -r -p "ORCID authorization code: " input </dev/tty
+        else
+            read -r input || true
+        fi
+        [[ -z "$input" ]] && { __log "ORCID authentication cancelled." -t info -l preprint; return 1; }
+
+        if [[ "$input" == *"code="* ]]; then
+            input="${input#*code=}"
+            input="${input%%&*}"
+            input="${input%%#*}"
+        fi
+        code="$(printf '%s' "$input" | tr -d '[:space:]')"
+        [[ -z "$code" ]] && { __log "No ORCID authorization code provided." -t error -l preprint; return 1; }
+
+        __log "Exchanging ORCID authorization code for an access token..." -t info -l preprint
+        if ! __preprint_orcid_token_request "authorization_code" "$code" "$redirect"; then
+            __log "ORCID authentication failed: ${ORCID_OAUTH_ERROR:-unknown error}" -t error -l preprint
+            return 1
+        fi
+
+        __preprint_orcid_store_oauth_token "$ORCID_OAUTH_ACCESS_TOKEN" "$ORCID_OAUTH_REFRESH_TOKEN" "$ORCID_OAUTH_ORCID" "$ORCID_OAUTH_SCOPE"
+        __preprint_cache_clear "orcid"
+        __log "ORCID authentication successful${ORCID_OAUTH_ORCID:+ as ${ORCID_OAUTH_ORCID}}." -t success -l preprint
+        [[ -n "$ORCID_OAUTH_SCOPE" ]] && __log "Granted scopes: ${ORCID_OAUTH_SCOPE}" -t info -l preprint
+        if [[ -n "$ORCID_OAUTH_SCOPE" && "$ORCID_OAUTH_SCOPE" != *"/activities/update"* ]]; then
+            __log "This ORCID token is read-only. Adding/updating works requires Member API credentials and --scope /activities/update." -t warning -l preprint
+        fi
+        return 0
     }
 
     __preprint_provider_orcid_download() {
@@ -303,7 +498,7 @@ __orcid__() {
         local orcid token api_url
         orcid="${ORCID_ID:-$(__preprint_get_conf orcid orcid)}"
         [[ -z "$orcid" ]] && orcid="$(__preprint_get_conf orcid profile)"
-        token="${ORCID_TOKEN:-$(__preprint_get_conf orcid token)}"
+        token="$(__preprint_orcid_ensure_token)"
         api_url="$(__preprint_orcid_api_url)"
 
         if [[ "$update_put_code" == *":"* ]]; then
@@ -312,8 +507,14 @@ __orcid__() {
         fi
 
         if [[ -z "$orcid" || -z "$token" ]]; then
-            __log "ORCID iD and OAuth token required. Run: preprint db set orcid --orcid <ID> --token <TOKEN>" -t error -l preprint
+            __log "ORCID iD and OAuth token required. Run: preprint db set orcid --profile <ID> --client-id <ID> --client-secret <SECRET>, then: preprint db auth orcid" -t error -l preprint
             return 1
+        fi
+
+        local granted_scope
+        granted_scope="$(__preprint_get_conf orcid oauth_scope)"
+        if [[ -n "$granted_scope" && "$granted_scope" != *"/activities/update"* ]]; then
+            __log "Stored ORCID token scope is '$granted_scope', which cannot write works. Use Member API credentials and: preprint db auth orcid --scope /activities/update" -t warning -l preprint
         fi
 
         local content_type="application/vnd.orcid+json"
@@ -488,7 +689,7 @@ __orcid__() {
         local orcid token api_url
         orcid="${ORCID_ID:-$(__preprint_get_conf orcid orcid)}"
         [[ -z "$orcid" ]] && orcid="$(__preprint_get_conf orcid profile)"
-        token="${ORCID_TOKEN:-$(__preprint_get_conf orcid token)}"
+        token="$(__preprint_orcid_ensure_token)"
         api_url="$(__preprint_orcid_api_url)"
 
         if [[ "$put_code" == *":"* ]]; then
@@ -497,7 +698,7 @@ __orcid__() {
         fi
 
         if [[ -z "$orcid" || -z "$token" || -z "$put_code" ]]; then
-            __log "ORCID iD, OAuth token, and work put-code required to drop an ORCID work." -t error -l preprint
+            __log "ORCID iD, OAuth token, and work put-code required. Run: preprint db auth orcid" -t error -l preprint
             return 1
         fi
 

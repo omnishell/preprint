@@ -14,12 +14,20 @@ __helper__() {
         [[ -z "$name" ]] && return 1
 
         local aliases="" pagination="offset" requires_file="true" requires_category="false" desc=""
+        local deposit="false" update="false" publish="false" remove="false"
+        local source_kind="none" auth="none"
         while [[ $# -gt 0 ]]; do
             case "$1" in
                 --aliases)           aliases="$2"; shift 2 ;;
                 --pagination)        pagination="$2"; shift 2 ;;
                 --requires-file)     requires_file="$2"; shift 2 ;;
                 --requires-category) requires_category="$2"; shift 2 ;;
+                --deposit)           deposit="$2"; shift 2 ;;
+                --update)            update="$2"; shift 2 ;;
+                --publish)           publish="$2"; shift 2 ;;
+                --remove)            remove="$2"; shift 2 ;;
+                --source-kind)       source_kind="$2"; shift 2 ;;
+                --auth)              auth="$2"; shift 2 ;;
                 --desc)              desc="$2"; shift 2 ;;
                 *) shift ;;
             esac
@@ -45,7 +53,54 @@ __helper__() {
         PREPRINT_PROVIDER_META["${name}:pagination"]="$pagination"
         PREPRINT_PROVIDER_META["${name}:requires_file"]="$requires_file"
         PREPRINT_PROVIDER_META["${name}:requires_category"]="$requires_category"
+        PREPRINT_PROVIDER_META["${name}:deposit"]="$deposit"
+        PREPRINT_PROVIDER_META["${name}:update"]="$update"
+        PREPRINT_PROVIDER_META["${name}:publish"]="$publish"
+        PREPRINT_PROVIDER_META["${name}:remove"]="$remove"
+        PREPRINT_PROVIDER_META["${name}:source"]="$source_kind"
+        PREPRINT_PROVIDER_META["${name}:auth"]="$auth"
         PREPRINT_PROVIDER_META["${name}:desc"]="$desc"
+    }
+
+    __preprint_provider_meta() {
+        local db="$(__preprint_norm_db "$1")" key="$2"
+        printf '%s' "${PREPRINT_PROVIDER_META["${db}:${key}"]:-}"
+    }
+
+    __preprint_provider_can() {
+        local db="$(__preprint_norm_db "$1")" cap="$2"
+        [[ "$(__preprint_provider_meta "$db" "$cap")" == "true" ]]
+    }
+
+    __preprint_record_url() {
+        local db="$(__preprint_norm_db "$1")" id="$2"
+        local fn="__preprint_provider_${db}_record_url"
+        declare -f "$fn" >/dev/null 2>&1 || return 1
+        "$fn" "$id"
+    }
+
+    __preprint_providers_table() {
+        printf "%-12s %-8s %-7s %-8s %-7s %-9s %-9s %-13s %s\n" \
+            "PROVIDER" "DEPOSIT" "UPDATE" "PUBLISH" "REMOVE" "FILE" "CATEGORY" "SOURCE" "AUTH"
+        printf "%-12s %-8s %-7s %-8s %-7s %-9s %-9s %-13s %s\n" \
+            "--------" "-------" "------" "-------" "------" "----" "--------" "------" "----"
+        local p flag_deposit flag_update flag_publish flag_remove file category source auth
+        for p in "${PREPRINT_PROVIDERS[@]}"; do
+            flag_deposit="$(__preprint_provider_meta "$p" deposit)"
+            flag_update="$(__preprint_provider_meta "$p" update)"
+            flag_publish="$(__preprint_provider_meta "$p" publish)"
+            flag_remove="$(__preprint_provider_meta "$p" remove)"
+            [[ "$flag_deposit" == "true" ]] && flag_deposit="yes" || flag_deposit="-"
+            [[ "$flag_update" == "true" ]] && flag_update="yes" || flag_update="-"
+            [[ "$flag_publish" == "true" ]] && flag_publish="yes" || flag_publish="-"
+            [[ "$flag_remove" == "true" ]] && flag_remove="yes" || flag_remove="-"
+            [[ "$(__preprint_provider_meta "$p" requires_file)" == "true" ]] && file="required" || file="-"
+            [[ "$(__preprint_provider_meta "$p" requires_category)" == "true" ]] && category="required" || category="-"
+            source="$(__preprint_provider_meta "$p" source)"; [[ -z "$source" ]] && source="-"
+            auth="$(__preprint_provider_meta "$p" auth)"; [[ -z "$auth" ]] && auth="-"
+            printf "%-12s %-8s %-7s %-8s %-7s %-9s %-9s %-13s %s\n" \
+                "$p" "$flag_deposit" "$flag_update" "$flag_publish" "$flag_remove" "$file" "$category" "$source" "$auth"
+        done
     }
 
     __preprint_norm_db() {
@@ -442,7 +497,8 @@ EOF
 
         local ex_title ex_authors ex_cat ex_msc ex_kw ex_abs
         ex_title=$(LC_ALL=C awk '/^Title:[ \t]+/ { sub(/^Title:[ \t]+/, ""); print; exit }' <<< "$info")
-        ex_authors=$(LC_ALL=C awk '/^Authors:[ \t]+/ { sub(/^Authors:[ \t]+/, ""); gsub(/, /, "; "); print; exit }' <<< "$info")
+        ex_authors=$(LC_ALL=C awk '/^Authors:[ \t]+/ { sub(/^Authors:[ \t]+/, ""); print; exit }' <<< "$info")
+        [[ "$db" != "scholar" ]] && ex_authors="${ex_authors//, /; }"
         ex_cat=$(LC_ALL=C awk '/^(Subject|Category|Domain):[ \t]+/ { sub(/^[^:]+:[ \t]+/, ""); print; exit }' <<< "$info")
         ex_msc=$(LC_ALL=C awk '/^MSC:[ \t]+/ { sub(/^MSC:[ \t]+/, ""); print; exit }' <<< "$info")
         ex_kw=$(LC_ALL=C awk '/^Keywords:[ \t]+/ { sub(/^Keywords:[ \t]+/, ""); print; exit }' <<< "$info")
@@ -876,6 +932,112 @@ EOF
         return 1
     }
 
+    # Downloads a PDF from a supported publication URL into <dest>. Used when a
+    # file-upload provider (currently Zenodo) is given only --from <url>.
+    __preprint_fetch_source_file() {
+        local url="$1" dest="$2" id=""
+        [[ -z "$url" || -z "$dest" ]] && return 1
+
+        if [[ "$url" =~ zenodo\.org/records?/([0-9]+) ]]; then
+            __preprint_download_entry "zenodo" "${BASH_REMATCH[1]}" "$dest"
+            return $?
+        fi
+        if [[ "$url" =~ 10\.(5281|5072)/zenodo\.([0-9]+) ]]; then
+            __preprint_download_entry "zenodo" "${BASH_REMATCH[2]}" "$dest"
+            return $?
+        fi
+
+        if [[ "$url" =~ 10\.48550/[Aa][Rr][Xx][Ii][Vv]\.([^/?#]+) ]]; then
+            __preprint_download_entry "arxiv" "${BASH_REMATCH[1]}" "$dest"
+            return $?
+        fi
+
+        if [[ "$url" =~ arxiv\.org/(abs|pdf)/([^/?#]+) ]]; then
+            id="${BASH_REMATCH[2]}"
+            [[ "$id" =~ ^(.+)v[0-9]+$ ]] && id="${BASH_REMATCH[1]}"
+            id="${id%.pdf}"
+            __preprint_download_entry "arxiv" "$id" "$dest"
+            return $?
+        fi
+
+        if [[ "$url" =~ hexagonmath\.org/(abs|pdf)/([^/?#]+) ]]; then
+            id="${BASH_REMATCH[2]}"
+            id="${id%.pdf}"
+            [[ "$id" =~ ^([0-9]{4}\.[0-9]{4,5})v[0-9]+$ ]] && id="${BASH_REMATCH[1]}"
+            __preprint_download_entry "hexagon" "$id" "$dest"
+            return $?
+        fi
+
+        if [[ "$url" =~ hal\.science/([a-z]+-[0-9]+v?[0-9]*) ]] || \
+           [[ "$url" =~ hal\.archives-ouvertes\.fr/([a-z]+-[0-9]+v?[0-9]*) ]]; then
+            __preprint_download_entry "hal" "${BASH_REMATCH[1]}" "$dest"
+            return $?
+        fi
+
+        if [[ "$url" =~ ^https?://(dx\.)?doi\.org/(10\..*)$ ]]; then
+            __preprint_resolve_doi_pdf "${BASH_REMATCH[2]}" "$dest" "zenodo_source.pdf"
+            return $?
+        fi
+
+        return 1
+    }
+
+    # Attempts to fetch a source archive (TeX/ZIP) using a provider-specific
+    # <provider>_fetch_source implementation.
+    __preprint_fetch_source_archive() {
+        local url="$1" dest="$2" db fn
+        [[ -z "$url" || -z "$dest" ]] && return 1
+        for db in "${PREPRINT_PROVIDERS[@]}"; do
+            fn="__preprint_provider_${db}_fetch_source"
+            declare -f "$fn" >/dev/null 2>&1 || continue
+            if "$fn" "$url" "$dest" && unzip -Z1 "$dest" 2>/dev/null | grep -qi '\.tex$'; then
+                return 0
+            fi
+            rm -f "$dest"
+        done
+        return 1
+    }
+
+    # Downloads the best available material for a target provider. arXiv
+    # prefers a TeX source archive and only falls back to PDF.
+    __preprint_fetch_for_target() {
+        local db="$1" url="$2" base="$3"
+        local source_kind="$(__preprint_provider_meta "$db" source)"
+        PREPRINT_FETCHED_FILE=""
+
+        case "$source_kind" in
+            tex|tex-or-pdf)
+                local source_zip="${base}.zip"
+                if __preprint_fetch_source_archive "$url" "$source_zip"; then
+                    PREPRINT_FETCHED_FILE="$source_zip"
+                    return 0
+                fi
+                rm -f "$source_zip"
+                if [[ "$source_kind" == "tex" ]]; then
+                    return 1
+                fi
+                local source_pdf="${base}.pdf"
+                if __preprint_fetch_source_file "$url" "$source_pdf"; then
+                    PREPRINT_FETCHED_FILE="$source_pdf"
+                    __log "No TeX source archive found for '$url'; using the PDF instead. The target provider may reject TeX-generated PDFs." -t warning -l preprint
+                    return 0
+                fi
+                return 1
+                ;;
+            pdf)
+                local pdf="${base}.pdf"
+                if __preprint_fetch_source_file "$url" "$pdf"; then
+                    PREPRINT_FETCHED_FILE="$pdf"
+                    return 0
+                fi
+                return 1
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    }
+
     __preprint_norm_sort() {
         local s="${1,,}"
         case "$s" in
@@ -1044,7 +1206,7 @@ EOF
                 for pair in "${pairs[@]}"; do
                     k="${pair%%:*}"
                     v="${pair#*:}"
-                    if [[ "$k" == "pass" || "$k" == "token" ]]; then
+                    if [[ "$k" == "pass" || "$k" == "token" || "$k" == "client_secret" || "$k" == "refresh_token" ]]; then
                         keys+=("${k}:*** (${#v} chars)")
                     elif [[ "$v" == *" "* ]]; then
                         keys+=("${k}:\"${v}\"")
@@ -1079,13 +1241,18 @@ EOF
         local db="$(__preprint_norm_db "$raw_db")"
         __preprint_require_registered_profile "$db" || return 1
 
-        local profile orcid user pass token sandbox
+        local profile orcid user pass token sandbox client_id client_secret redirect_uri refresh_token oauth_scope
         profile="$(__preprint_get_conf "$db" profile)"
         [[ -z "$profile" ]] && profile="$(__preprint_get_conf "$db" author)"
         orcid="$(__preprint_get_conf "$db" orcid)"
         user="$(__preprint_get_conf "$db" user)"
         pass="$(__preprint_get_conf "$db" pass)"
         token="$(__preprint_get_conf "$db" token)"
+        client_id="$(__preprint_get_conf "$db" client_id)"
+        client_secret="$(__preprint_get_conf "$db" client_secret)"
+        redirect_uri="$(__preprint_get_conf "$db" redirect_uri)"
+        refresh_token="$(__preprint_get_conf "$db" refresh_token)"
+        oauth_scope="$(__preprint_get_conf "$db" oauth_scope)"
         sandbox="$(__preprint_get_conf "$db" sandbox)"
         [[ -z "$sandbox" ]] && sandbox="false"
 
@@ -1103,6 +1270,19 @@ EOF
             printf "Token:     *** (%d chars)\n" "${#token}"
         else
             printf "Token:     -\n"
+        fi
+        printf "Client ID: %s\n" "${client_id:--}"
+        if [[ -n "$client_secret" ]]; then
+            printf "Client Secret: *** (%d chars)\n" "${#client_secret}"
+        else
+            printf "Client Secret: -\n"
+        fi
+        printf "Redirect URI:  %s\n" "${redirect_uri:--}"
+        printf "OAuth Scope:   %s\n" "${oauth_scope:--}"
+        if [[ -n "$refresh_token" ]]; then
+            printf "Refresh Token: *** (%d chars)\n" "${#refresh_token}"
+        else
+            printf "Refresh Token: -\n"
         fi
         printf "Sandbox:   %s\n" "$sandbox"
     }
@@ -1129,7 +1309,7 @@ EOF
         set -- "${rem_args[@]}"
 
         if [[ -z "$raw_db" ]]; then
-            __log "Usage: preprint db set <provider> [--profile <id>] [--orcid <id>] [--token|--api-key <tok>] [--user <u>] [--pass <p>] [--sandbox|--no-sandbox]" -t error -l preprint
+            __log "Usage: preprint db set <provider> [--profile <id>] [--orcid <id>] [--token|--api-key <tok>] [--client-id <id>] [--client-secret <secret>] [--redirect-uri <uri>] [--scope <scopes>] [--user <u>] [--pass <p>] [--sandbox|--no-sandbox]" -t error -l preprint
             return 1
         fi
 
@@ -1137,12 +1317,18 @@ EOF
         __preprint_require_provider "$db" || return 1
 
         local token user pass orcid profile sandbox
+        local client_id client_secret redirect_uri refresh_token oauth_scope
         token="$(__preprint_get_conf "$db" token)"
         user="$(__preprint_get_conf "$db" user)"
         pass="$(__preprint_get_conf "$db" pass)"
         orcid="$(__preprint_get_conf "$db" orcid)"
         profile="$(__preprint_get_conf "$db" profile)"
         [[ -z "$profile" ]] && profile="$(__preprint_get_conf "$db" author)"
+        client_id="$(__preprint_get_conf "$db" client_id)"
+        client_secret="$(__preprint_get_conf "$db" client_secret)"
+        redirect_uri="$(__preprint_get_conf "$db" redirect_uri)"
+        refresh_token="$(__preprint_get_conf "$db" refresh_token)"
+        oauth_scope="$(__preprint_get_conf "$db" oauth_scope)"
         sandbox="$(__preprint_get_conf "$db" sandbox)"
         [[ -z "$sandbox" ]] && sandbox="false"
 
@@ -1166,6 +1352,18 @@ EOF
             echo ""
             [[ "$in_val" == "-" ]] && token="" || [[ -n "$in_val" ]] && token="$in_val"
 
+            if [[ "$db" == "orcid" ]]; then
+                read -r -p "  OAuth Client ID [${client_id:--}]: " in_val </dev/tty
+                [[ "$in_val" == "-" ]] && client_id="" || [[ -n "$in_val" ]] && client_id="$in_val"
+
+                read -r -s -p "  OAuth Client Secret [$( [[ -n "$client_secret" ]] && echo "***" || echo "-" )]: " in_val </dev/tty
+                echo ""
+                [[ "$in_val" == "-" ]] && client_secret="" || [[ -n "$in_val" ]] && client_secret="$in_val"
+
+                read -r -p "  OAuth Redirect URI [${redirect_uri:-https://developers.google.com/oauthplayground}]: " in_val </dev/tty
+                [[ "$in_val" == "-" ]] && redirect_uri="" || [[ -n "$in_val" ]] && redirect_uri="$in_val"
+            fi
+
             read -r -p "  Sandbox (true/false) [${sandbox}]: " in_val </dev/tty
             if [[ "$in_val" == "true" || "$in_val" == "false" ]]; then
                 sandbox="$in_val"
@@ -1185,6 +1383,26 @@ EOF
                     --orcid=*)          orcid="${1#*=}"; shift ;;
                     --profile|--author) profile="$2"; shift 2 ;;
                     --profile=*|--author=*) profile="${1#*=}"; shift ;;
+                    --client-id|--client_id)
+                                        client_id="$2"; shift 2 ;;
+                    --client-id=*|--client_id=*)
+                                        client_id="${1#*=}"; shift ;;
+                    --client-secret|--client_secret)
+                                        client_secret="$2"; shift 2 ;;
+                    --client-secret=*|--client_secret=*)
+                                        client_secret="${1#*=}"; shift ;;
+                    --redirect-uri|--redirect_uri)
+                                        redirect_uri="$2"; shift 2 ;;
+                    --redirect-uri=*|--redirect_uri=*)
+                                        redirect_uri="${1#*=}"; shift ;;
+                    --refresh-token|--refresh_token)
+                                        refresh_token="$2"; shift 2 ;;
+                    --refresh-token=*|--refresh_token=*)
+                                        refresh_token="${1#*=}"; shift ;;
+                    --scope|--oauth-scope|--oauth_scope)
+                                        oauth_scope="$2"; shift 2 ;;
+                    --scope=*|--oauth-scope=*|--oauth_scope=*)
+                                        oauth_scope="${1#*=}"; shift ;;
                     --sandbox)          sandbox="true"; shift ;;
                     --no-sandbox)       sandbox="false"; shift ;;
                     *) shift ;;
@@ -1198,11 +1416,77 @@ EOF
         [[ -n "$user" ]]    && val+=",user:$user"
         [[ -n "$pass" ]]    && val+=",pass:$pass"
         [[ -n "$token" ]]   && val+=",token:$token"
+        [[ -n "$client_id" ]]     && val+=",client_id:$client_id"
+        [[ -n "$client_secret" ]] && val+=",client_secret:$client_secret"
+        [[ -n "$redirect_uri" ]]  && val+=",redirect_uri:$redirect_uri"
+        [[ -n "$refresh_token" ]] && val+=",refresh_token:$refresh_token"
+        [[ -n "$oauth_scope" ]]   && val+=",oauth_scope:$oauth_scope"
 
         PREPRINT_CONF["$db"]="$val"
         __preprint_save_omnirc
         __preprint_cache_clear "$db"
         __log "Configuration for '$db' updated." -t success -l preprint
+        if [[ "$db" == "orcid" && -n "$client_id" && -n "$client_secret" && -z "$token" ]]; then
+            __log "ORCID client credentials stored. Run: preprint db auth orcid" -t info -l preprint
+        fi
+    }
+
+    __preprint_conf_auth() {
+        __preprint_load_omnirc
+        local raw_db="" scope_override=""
+        local -a rem_args=()
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                -d|--database) raw_db="$2"; shift 2 ;;
+                --database=*)  raw_db="${1#*=}"; shift ;;
+                -h|--help)
+                    cat <<'EOF' >&2
+USAGE:
+    preprint db auth <provider> [--client-id <id>] [--client-secret <secret>]
+                                  [--redirect-uri <uri>] [--scope <scopes>]
+                                  [--profile <id>] [--sandbox|--no-sandbox]
+EOF
+                    return 0
+                    ;;
+                --scope|--oauth-scope|--oauth_scope)
+                    scope_override="$2"
+                    rem_args+=("$1" "$2")
+                    shift 2
+                    ;;
+                --scope=*|--oauth-scope=*|--oauth_scope=*)
+                    scope_override="${1#*=}"
+                    rem_args+=("$1")
+                    shift
+                    ;;
+                -*) rem_args+=("$1"); shift ;;
+                *)
+                    if [[ -z "$raw_db" && ${#rem_args[@]} -eq 0 ]]; then
+                        raw_db="$1"
+                    else
+                        rem_args+=("$1")
+                    fi
+                    shift
+                    ;;
+            esac
+        done
+
+        if [[ -z "$raw_db" ]]; then
+            __log "Usage: preprint db auth <provider> [--client-id <id>] [--client-secret <secret>] [--redirect-uri <uri>] [--scope <scopes>]" -t error -l preprint
+            return 1
+        fi
+
+        local db="$(__preprint_norm_db "$raw_db")"
+        __preprint_require_provider "$db" || return 1
+
+        if ! declare -f "__preprint_provider_${db}_auth" >/dev/null 2>&1; then
+            __log "Provider '$db' does not support interactive authentication." -t error -l preprint
+            return 1
+        fi
+
+        if (( ${#rem_args[@]} > 0 )); then
+            __preprint_conf_set -d "$db" "${rem_args[@]}" || return 1
+        fi
+        __preprint_call "$db" auth "${scope_override:-}"
     }
 
     __preprint_conf_rm() {
@@ -1438,6 +1722,10 @@ EOF
             return 1
         fi
         __preprint_require_registered_profile "$db" || return 1
+        if ! __preprint_provider_can "$db" remove; then
+            __log "Provider '$db' does not support removing entries." -t error -l preprint
+            return 1
+        fi
 
         if [[ -z "$entry_id" ]]; then
             if ! command -v fzf >/dev/null 2>&1; then
@@ -1547,9 +1835,10 @@ EOF
         local PREPRINT_SEND_ABSTRACT="" PREPRINT_SEND_CATEGORY=""
         local PREPRINT_SEND_MSC="" PREPRINT_SEND_KEYWORDS="" PREPRINT_SEND_COMMENTS=""
         local PREPRINT_SEND_DOI="" PREPRINT_SEND_URL="" PREPRINT_SEND_FROM="" PREPRINT_SEND_JOURNAL=""
-        local PREPRINT_SEND_TYPE="preprint" PREPRINT_SEND_TYPE_EXPLICIT=0 PREPRINT_SEND_DATE=""
+        local PREPRINT_SEND_TYPE="preprint" PREPRINT_SEND_TYPE_EXPLICIT=0
+        local PREPRINT_SEND_DATE="" PREPRINT_SEND_DATE_EXPLICIT=0
         local PREPRINT_SEND_UPDATE_ID="" PREPRINT_LAST_DRAFT_ID=""
-        local auto_yes=0 auto_publish=0 is_update=0
+        local auto_yes=0 auto_publish=0 is_update=0 dry_run=0
         declare -A PREPRINT_SEND_EXT_IDS=()
 
         while [[ $# -gt 0 ]]; do
@@ -1576,6 +1865,7 @@ EOF
                 --comments=*|--comment=*|--changelog=*)
                     PREPRINT_SEND_COMMENTS="${1#*=}"; shift ;;
                 -y|--yes)         auto_yes=1; shift ;;
+                --dry-run)        dry_run=1; shift ;;
                 -m|--meta)        PREPRINT_SEND_META="$2"; shift 2 ;;
                 --meta=*)         PREPRINT_SEND_META="${1#*=}"; shift ;;
                 -t|--title)       PREPRINT_SEND_TITLE="$2"; shift 2 ;;
@@ -1612,8 +1902,8 @@ EOF
                 --journal=*)      PREPRINT_SEND_JOURNAL="${1#*=}"; shift ;;
                 --type)           PREPRINT_SEND_TYPE="$2"; PREPRINT_SEND_TYPE_EXPLICIT=1; shift 2 ;;
                 --type=*)         PREPRINT_SEND_TYPE="${1#*=}"; PREPRINT_SEND_TYPE_EXPLICIT=1; shift ;;
-                --date)           PREPRINT_SEND_DATE="$2"; shift 2 ;;
-                --date=*)         PREPRINT_SEND_DATE="${1#*=}"; shift ;;
+                --date)           PREPRINT_SEND_DATE="$2"; PREPRINT_SEND_DATE_EXPLICIT=1; shift 2 ;;
+                --date=*)         PREPRINT_SEND_DATE="${1#*=}"; PREPRINT_SEND_DATE_EXPLICIT=1; shift ;;
                 --id)
                     if (( is_update == 1 )) && [[ -z "$PREPRINT_SEND_UPDATE_ID" && "$2" != *":"* ]]; then
                         PREPRINT_SEND_UPDATE_ID="$2"
@@ -1658,7 +1948,15 @@ EOF
             __log "Usage: preprint paper send [<file>|-f/--from <url>] [-p/--publish] [-u/--update [<id>]] [-c <category>] [-m <meta_file>] -d/--database <provider>" -t error -l preprint
             return 1
         }
-        __preprint_require_registered_profile "$db" || return 1
+        if (( dry_run == 1 )); then
+            __preprint_require_provider "$db" || return 1
+        else
+            __preprint_require_registered_profile "$db" || return 1
+        fi
+        if ! __preprint_provider_can "$db" deposit; then
+            __log "Provider '$db' is read-only and does not support send/deposit operations." -t error -l preprint
+            return 1
+        fi
 
         if (( is_update == 1 )) && [[ -z "$PREPRINT_SEND_UPDATE_ID" ]]; then
             if ! command -v fzf >/dev/null 2>&1; then
@@ -1684,8 +1982,14 @@ EOF
             __preprint_load_kv_meta "$PREPRINT_SEND_META"
         fi
 
-        local req_file="${PREPRINT_PROVIDER_META["${db}:requires_file"]:-true}"
-        if [[ "$req_file" == "true" && -z "$PREPRINT_SEND_FILE" ]]; then
+        local req_file="$(__preprint_provider_meta "$db" requires_file)"
+        local source_kind="$(__preprint_provider_meta "$db" source)"
+        [[ -z "$req_file" ]] && req_file="true"
+        local auto_fetch_source=0
+        if [[ -z "$PREPRINT_SEND_FILE" && -n "$PREPRINT_SEND_FROM" && "$source_kind" != "none" ]]; then
+            auto_fetch_source=1
+        fi
+        if [[ "$req_file" == "true" && -z "$PREPRINT_SEND_FILE" && $auto_fetch_source -eq 0 ]]; then
             __log "Usage: preprint paper send <file> [options] -d/--database $db" -t error -l preprint
             return 1
         fi
@@ -1746,6 +2050,30 @@ EOF
 
         [[ -z "$PREPRINT_SEND_DATE" ]] && printf -v PREPRINT_SEND_DATE "%(%Y-%m-%d)T" -1
 
+        local fetched_source="" fetch_base=""
+        if (( auto_fetch_source == 1 && dry_run == 0 )); then
+            fetch_base=$(mktemp "${TMPDIR:-/tmp}/preprint_source_XXXXXX" 2>/dev/null) || {
+                __log "Could not create a temporary file for the source material." -t error -l preprint
+                return 1
+            }
+            rm -f "$fetch_base"
+            __log "Downloading source material from '$PREPRINT_SEND_FROM' for $db upload..." -t info -l preprint
+            if ! __preprint_fetch_for_target "$db" "$PREPRINT_SEND_FROM" "$fetch_base"; then
+                rm -f "${fetch_base}.pdf" "${fetch_base}.zip"
+                fetched_source=""
+                if [[ "$req_file" != "true" ]]; then
+                    __log "Could not download source material from '$PREPRINT_SEND_FROM'; continuing with a metadata-only $db deposit." -t warning -l preprint
+                    auto_fetch_source=0
+                else
+                    __log "Could not download source material from '$PREPRINT_SEND_FROM'." -t error -l preprint
+                    return 1
+                fi
+            else
+                fetched_source="$PREPRINT_FETCHED_FILE"
+                PREPRINT_SEND_FILE="$fetched_source"
+            fi
+        fi
+
         local ext_ids_str="" ek
         for ek in "${!PREPRINT_SEND_EXT_IDS[@]}"; do
             ext_ids_str+="${ext_ids_str:+, }${ek}:${PREPRINT_SEND_EXT_IDS[$ek]}"
@@ -1758,6 +2086,8 @@ EOF
             file_info="${PREPRINT_SEND_FILE} (${fbytes} bytes)"
         elif [[ -n "$PREPRINT_SEND_FILE" && -d "$PREPRINT_SEND_FILE" ]]; then
             file_info="${PREPRINT_SEND_FILE}/ (source directory)"
+        elif (( auto_fetch_source == 1 && dry_run == 1 )); then
+            file_info="would download ${source_kind} material from ${PREPRINT_SEND_FROM}"
         fi
 
         local mode_label="NEW SUBMISSION"
@@ -1820,12 +2150,27 @@ EOF
         fi
         echo "========================================================================"
 
+        if (( dry_run == 1 )); then
+            echo "DRY RUN: no files were uploaded and no records were created, updated, or published."
+            (( auto_fetch_source == 1 )) && echo "Would download source material from: ${PREPRINT_SEND_FROM} (${source_kind})"
+            if (( auto_publish == 1 )); then
+                if __preprint_provider_can "$db" publish && \
+                   declare -f "__preprint_provider_${db}_publish" >/dev/null 2>&1; then
+                    echo "Would publish automatically after staging."
+                else
+                    echo "Publish was requested, but '$db' does not support staged publishing."
+                fi
+            fi
+            return 0
+        fi
+
         if (( auto_yes == 0 )) && [[ -t 0 && -t 1 ]]; then
             local confirm_ans=""
             read -r -p "Proceed with sending to '$db'? [y/N] " confirm_ans </dev/tty
             case "$confirm_ans" in
                 [Yy]*) ;;
                 *)
+                    [[ -n "$fetched_source" ]] && rm -f "$fetched_source"
                     __log "Submission to '$db' cancelled by user." -t info -l preprint
                     return 0
                     ;;
@@ -1833,15 +2178,16 @@ EOF
         fi
 
         local send_rc=0
-        if (( is_update == 1 )); then
-            if declare -f "__preprint_provider_${db}_update" >/dev/null 2>&1; then
-                __preprint_call "$db" update "$PREPRINT_SEND_UPDATE_ID" || send_rc=$?
-            else
-                __preprint_call "$db" send || send_rc=$?
-            fi
+        if (( is_update == 1 )) && __preprint_provider_can "$db" update && \
+           declare -f "__preprint_provider_${db}_update" >/dev/null 2>&1; then
+            __preprint_call "$db" update "$PREPRINT_SEND_UPDATE_ID" || send_rc=$?
         else
+            if (( is_update == 1 )); then
+                __log "Provider '$db' does not support version updates; creating a new deposit." -t warning -l preprint
+            fi
             __preprint_call "$db" send || send_rc=$?
         fi
+        [[ -n "$fetched_source" ]] && rm -f "$fetched_source"
         (( send_rc != 0 )) && return "$send_rc"
 
         if [[ "$db" == "orcid" || "$db" == "scholar" ]]; then
@@ -1889,7 +2235,7 @@ EOF
                     update_id="$2"; shift 2 ;;
                 --id=*|--update=*)
                     update_id="${1#*=}"; shift ;;
-                -m|-t|-a|-A|-c|--affiliation|--address|--email|--msc|--keywords|--comments|--comment|--changelog|--doi|--url|--journal|--type|--date)
+                -m|-t|-a|-A|-c|--meta|--title|--author|--abstract|--affiliation|--address|--email|--msc|--keywords|--comments|--comment|--changelog|--doi|--url|--journal|--type|--date|--from)
                     passthrough+=("$1" "$2"); shift 2 ;;
                 -*=*)
                     passthrough+=("$1"); shift ;;
@@ -1958,6 +2304,197 @@ EOF
     }    
 
 
+    __preprint_paper_transfer() {
+        local source="" target="" all=0 include_drafts=0 limit=0 filter=""
+        local category="" publish=0 dry_run=0 auto_yes=0
+        local -a ids=()
+
+        while [[ $# -gt 0 ]]; do
+            case "$1" in
+                --from|-F)        source="$(__preprint_norm_db "$2")"; shift 2 ;;
+                --from=*)         source="$(__preprint_norm_db "${1#*=}")"; shift ;;
+                --to|-T)          target="$(__preprint_norm_db "$2")"; shift 2 ;;
+                --to=*)           target="$(__preprint_norm_db "${1#*=}")"; shift ;;
+                -i|--id)          ids+=("$2"); shift 2 ;;
+                --id=*)           ids+=("${1#*=}"); shift ;;
+                -a|--all)         all=1; shift ;;
+                --include-drafts) include_drafts=1; shift ;;
+                -n|--limit)       limit="$2"; shift 2 ;;
+                --limit=*)        limit="${1#*=}"; shift ;;
+                --filter)         filter="$2"; shift 2 ;;
+                --filter=*)       filter="${1#*=}"; shift ;;
+                -c|--category)    category="$2"; shift 2 ;;
+                --category=*)     category="${1#*=}"; shift ;;
+                -p|--publish)     publish=1; shift ;;
+                --dry-run)        dry_run=1; shift ;;
+                -y|--yes)         auto_yes=1; shift ;;
+                -h|--help)
+                    cat <<'EOF' >&2
+USAGE:
+    preprint paper transfer --from <provider> --to <provider> --all [options]
+    preprint paper transfer --from <provider> --to <provider> --id <id> [--id <id> ...]
+
+OPTIONS:
+    --from <provider>     Source provider
+    --to <provider>       Target provider
+    --id <id>             Specific source entry (repeatable)
+    --all                 Transfer all published source entries
+    --include-drafts      Include draft entries with --all
+    --limit <N>           Limit the number of entries
+    --filter <regex>      Filter source listing lines
+    -c, --category <cat>  Target category (when required)
+    -p, --publish         Publish after staging
+    --dry-run             Show the plan without writing anything
+    -y, --yes             Skip the batch confirmation prompt
+EOF
+                    return 0
+                    ;;
+                -*)
+                    __log "Unknown option '$1' for 'preprint paper transfer'." -t error -l preprint
+                    return 1
+                    ;;
+                *)
+                    if [[ -z "$source" ]]; then
+                        source="$(__preprint_norm_db "$1")"
+                    elif [[ -z "$target" ]]; then
+                        target="$(__preprint_norm_db "$1")"
+                    else
+                        __log "Unexpected argument '$1'." -t error -l preprint
+                        return 1
+                    fi
+                    shift
+                    ;;
+            esac
+        done
+
+        if [[ -z "$source" || -z "$target" ]]; then
+            __log "Usage: preprint paper transfer --from <provider> --to <provider> --all|--id <id>" -t error -l preprint
+            return 1
+        fi
+        __preprint_require_provider "$source" || return 1
+        __preprint_require_provider "$target" || return 1
+        if [[ "$source" == "$target" ]]; then
+            __log "Source and target providers must be different." -t error -l preprint
+            return 1
+        fi
+        if ! __preprint_provider_can "$target" deposit; then
+            __log "Target provider '$target' is read-only and cannot receive transfers." -t error -l preprint
+            return 1
+        fi
+        if (( publish == 1 )) && ! __preprint_provider_can "$target" publish; then
+            __log "Target provider '$target' does not support publishing; -p/--publish will be ignored." -t warning -l preprint
+            publish=0
+        fi
+        if (( dry_run == 0 )); then
+            __preprint_require_registered_profile "$target" || return 1
+        fi
+
+        if [[ $(__preprint_provider_meta "$target" requires_category) == "true" && -z "$category" ]]; then
+            __log "Target provider '$target' requires a category. Pass -c/--category <category>." -t error -l preprint
+            return 1
+        fi
+
+        if (( ${#ids[@]} == 0 && all == 0 )); then
+            __log "Pass --all or at least one --id <id>." -t error -l preprint
+            return 1
+        fi
+
+        if (( all == 1 )); then
+            local list_out
+            list_out="$(__preprint_paper_ls "$source" -s 2>/dev/null)" || {
+                __log "Could not list entries from '$source'." -t error -l preprint
+                return 1
+            }
+            if [[ -z "$list_out" || "$list_out" == "No "* ]]; then
+                __log "No entries found in '$source'." -t info -l preprint
+                return 0
+            fi
+            if [[ -n "$filter" ]]; then
+                list_out="$(printf '%s\n' "$list_out" | grep -E -- "$filter" || true)"
+            fi
+            local extracted=""
+            if (( include_drafts == 1 )); then
+                extracted="$(printf '%s\n' "$list_out" | LC_ALL=C awk -F'[][]' '/^\[[^]]+\]/ { print $2 }')"
+            else
+                extracted="$(printf '%s\n' "$list_out" | LC_ALL=C awk -F'[][]' '/^\[[^]]+\]/ && /\[PUBLISHED\]/ { print $2 }')"
+            fi
+            while IFS= read -r id; do
+                [[ -n "$id" ]] && ids+=("$id")
+            done <<< "$extracted"
+        fi
+
+        if (( ${#ids[@]} == 0 )); then
+            __log "No matching entries to transfer." -t info -l preprint
+            return 0
+        fi
+        if (( limit > 0 && ${#ids[@]} > limit )); then
+            ids=("${ids[@]:0:$limit}")
+        fi
+        # Preserve order but remove duplicate IDs.
+        local deduped=""
+        deduped=$(printf '%s\n' "${ids[@]}" | LC_ALL=C awk 'NF && !seen[$0]++')
+        ids=()
+        while IFS= read -r id; do
+            [[ -n "$id" ]] && ids+=("$id")
+        done <<< "$deduped"
+
+        local total="${#ids[@]}"
+        echo "Transfer plan:"
+        echo "  Source:  $source"
+        echo "  Target:  $target"
+        echo "  Entries: $total"
+        [[ -n "$category" ]] && echo "  Category: $category"
+        (( publish == 1 )) && echo "  Publish: yes"
+        (( dry_run == 1 )) && echo "  Mode:    dry run (no changes)"
+
+        if (( dry_run == 0 && auto_yes == 0 )); then
+            if [[ -t 0 && -t 1 ]]; then
+                local ans=""
+                read -r -p "Proceed with transferring $total entries from '$source' to '$target'? [y/N] " ans </dev/tty
+                case "$ans" in
+                    [Yy]*) ;;
+                    *) __log "Transfer cancelled." -t info -l preprint; return 0 ;;
+                esac
+            else
+                __log "Refusing non-interactive batch transfer without --yes." -t error -l preprint
+                return 1
+            fi
+        fi
+
+        local ok=0 failed=0 skipped=0 idx=0 id source_url rc
+        local -a send_args=()
+        for id in "${ids[@]}"; do
+            ((idx++))
+            source_url="$(__preprint_record_url "$source" "$id" 2>/dev/null)" || {
+                __log "[$idx/$total] Skipping '$id': no transferable URL for provider '$source'." -t warning -l preprint
+                ((skipped++))
+                continue
+            }
+            echo ""
+            __log "[$idx/$total] Transferring $source:$id -> $target" -t info -l preprint
+            send_args=(-d "$target" -f "$source_url" -y)
+            [[ -n "$category" ]] && send_args+=(-c "$category")
+            (( publish == 1 )) && send_args+=(-p)
+            (( dry_run == 1 )) && send_args+=(--dry-run)
+            if __preprint_paper_send "${send_args[@]}"; then
+                ((ok++))
+            else
+                __log "[$idx/$total] Transfer failed for '$id'." -t error -l preprint
+                ((failed++))
+            fi
+        done
+
+        if (( dry_run == 1 )); then
+            __log "Transfer dry-run: $ok planned, $failed failed, $skipped skipped (total $total)." \
+                -t "$( (( failed > 0 )) && echo warning || echo success )" -l preprint
+        else
+            __log "Transfer summary: $ok succeeded, $failed failed, $skipped skipped (total $total)." \
+                -t "$( (( failed > 0 )) && echo warning || echo success )" -l preprint
+        fi
+        (( failed > 0 )) && return 1
+        return 0
+    }
+
     __preprint_paper_publish() {
         local target="" db=""
         while [[ $# -gt 0 ]]; do
@@ -1989,7 +2526,8 @@ EOF
         fi
         __preprint_require_registered_profile "$db" || return 1
 
-        if ! declare -f "__preprint_provider_${db}_publish" >/dev/null 2>&1; then
+        if ! __preprint_provider_can "$db" publish || \
+           ! declare -f "__preprint_provider_${db}_publish" >/dev/null 2>&1; then
             __log "Provider '$db' does not support staged draft publishing." -t error -l preprint
             return 1
         fi

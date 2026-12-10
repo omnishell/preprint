@@ -61,6 +61,9 @@ Configure profile identifiers, API tokens, or credentials for `arxiv`, `zenodo`,
 preprint database ls
 preprint db ls
 
+# Show provider capabilities (deposit/update/publish/source/auth)
+preprint db providers
+
 # Configure arXiv profile / SWORD credentials
 preprint database set arxiv --profile <author_id> [--orcid <orcid_id>] [--user <user>] [--pass <pass>]
 
@@ -72,11 +75,46 @@ preprint database set zenodo --api-key <zenodo_api_key>
 # Configure HAL author ID (idHal) and credentials
 preprint database set hal --profile <idhal_or_name> [--orcid <orcid_id>] [--user <user>] [--pass <pass>]
 
-# Configure ORCID iD and optional OAuth access token (for writing works)
-preprint database set orcid --profile <0000-0000-0000-0000> [--token <orcid_token>] [--sandbox|--no-sandbox]
+# Configure ORCID iD and OAuth client credentials (for writing works)
+preprint database set orcid --profile <0000-0000-0000-0000> \
+  --client-id <orcid_client_id> \
+  --client-secret <orcid_client_secret> \
+  [--redirect-uri <registered_redirect_uri>] \
+  [--sandbox|--no-sandbox]
+
+# Authorize the client and store the resulting access/refresh tokens
+# Default scope is /authenticate (read-only)
+preprint database auth orcid
+
+# To add/update works, authorized Member API credentials must request:
+preprint database auth orcid --scope /activities/update
+
+# A pre-existing bearer token can still be supplied directly
+preprint database set orcid --profile <0000-0000-0000-0000> --token <orcid_token>
 
 # Remove stored configuration for a database
 preprint database rm <arxiv|zenodo|hal|orcid>
+```
+
+`preprint db auth orcid` runs the three-legged ORCID OAuth flow. It prints an
+authorization URL using the configured client ID, scope, and redirect URI;
+after authorizing, paste the redirected URL or authorization code back into
+the terminal. The access token and refresh token are stored in `$OMNIRC`.
+The redirect URI must exactly match one registered for the ORCID client.
+
+The default scope is `/authenticate`, matching a standard ORCID Public API
+client. Adding or updating works requires ORCID Member API credentials and the
+`/activities/update` scope.
+
+When sending to Zenodo with `--from <url>` and no local file, `preprint`
+downloads the source PDF automatically. For example:
+
+```bash
+# Cross-post a Hexagon paper to Zenodo (creates a draft)
+preprint paper send -d zenodo --from https://hexagonmath.org/abs/2612.00951
+
+# Create and publish immediately
+preprint paper send -d zenodo --from https://hexagonmath.org/abs/2612.00951 -p
 ```
 
 ### Supported Environment Variable Overrides
@@ -86,7 +124,7 @@ You can also supply credentials via environment variables:
 - **arXiv**: `ARXIV_PROFILE`, `ARXIV_ORCID`, `ARXIV_USER`, `ARXIV_PASS`, `ARXIV_TOKEN`
 - **Zenodo**: `ZENODO_TOKEN` (or `ZENODO_API_KEY`), `ZENODO_SANDBOX=1`
 - **HAL**: `HAL_PROFILE`, `HAL_ORCID`, `HAL_USER`, `HAL_PASS`, `HAL_TOKEN`
-- **ORCID**: `ORCID_ID` (or `ORCID_PROFILE`), `ORCID_TOKEN`, `ORCID_SANDBOX=1`
+- **ORCID**: `ORCID_ID` (or `ORCID_PROFILE`), `ORCID_TOKEN`, `ORCID_CLIENT_ID`, `ORCID_CLIENT_SECRET`, `ORCID_REDIRECT_URI`, `ORCID_OAUTH_SCOPE`, `ORCID_SANDBOX=1`, `ORCID_INSECURE=1`
 
 ---
 
@@ -215,7 +253,36 @@ preprint send [<file>|-f|--from <url>] -d|--database <arxiv|zenodo|hal|orcid> \
   [--journal <journal_title>] \
   [--type <work_type>] \
   [--date <YYYY-MM-DD>] \
+  [--dry-run] \
   [--publish]
+```
+
+### Cross-Posting (`preprint paper transfer`)
+
+Transfer entries between providers without manually supplying every metadata field:
+
+```bash
+# Transfer one entry
+preprint paper transfer --from zenodo --to hal --id 4031161 -c math.CT
+
+# Transfer all published entries
+preprint paper transfer --from arxiv --to zenodo --all -y
+
+# Preview without writing anything
+preprint paper transfer --from hexagon --to arxiv --all -c math.CT --dry-run
+
+# Include drafts and filter by title
+preprint paper transfer --from zenodo --to orcid --all --include-drafts \
+  --filter "Hilbert"
+```
+
+Use `preprint db providers` to see which providers support deposit, update, publish, removal, source fetching, and authentication.
+
+`--dry-run` can also be used directly with `send`:
+
+```bash
+preprint paper send -d arxiv -f https://zenodo.org/records/4031161 \
+  -c math.CT --dry-run
 ```
 
 ### Metadata File Format (`-m|--meta`)

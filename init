@@ -26,6 +26,8 @@ $(__preprint_providers_help_table)
 DATABASE COMMANDS ('preprint database' | 'preprint db'):
     db ls                          List registered databases and configuration status
     db set <provider> [options]    Configure profile ID & credentials (interactive or via flags)
+    db auth <provider> [options]   Run interactive OAuth authentication (ORCID)
+    db providers                   Show provider capabilities (deposit/update/publish/source/auth)
     db get [<provider>]            Inspect configuration & credentials for <provider>
     db rm <provider>               Remove stored configuration & cache for <provider>
     db sync [<provider>|--all]     Sync remote profile papers into local cache
@@ -36,6 +38,8 @@ PAPER COMMANDS ('preprint paper'):
     paper send [<file>] -d <prov>  Send/stage a paper (-p/--publish to publish immediately, -u/--update [<id>] for new version)
     paper update [<id>] [<file>] -d <prov>
                                    Submit a new version of an existing paper (-p/--publish, --comments <text>)
+    paper transfer --from <prov> --to <prov> --all|--id <id>
+                                   Cross-post entries between providers (--dry-run supported)
     paper publish [<id>] -d <prov> Publish a staged [DRAFT] paper (omit <id> to pick via fzf)
     paper drop [<id>] -d <prov>    Remove/cancel a paper or [DRAFT] from <provider>
     paper get [<id>] -d <prov>     Inspect paper/draft metadata (-D/--download, -o/--output <path>)
@@ -46,6 +50,10 @@ DATABASE SET OPTIONS ('preprint db set'):
     --profile <id>          Profile ID (Author ID, idHAL, ORCID iD, Scholar ID, OpenAlex ID, DBLP PID)
     --orcid <id>            ORCID iD (e.g., 0000-0003-3717-6774)
     --token <token>         API Token / OAuth Bearer token / API Key (alias: --api-key)
+    --client-id <id>        OAuth client ID (ORCID)
+    --client-secret <s>     OAuth client secret (ORCID)
+    --redirect-uri <uri>    OAuth redirect URI registered with ORCID
+    --scope <scopes>        OAuth scopes (ORCID: /authenticate or /activities/update)
     --user <user>           Account username/email
     --pass <pass>           Account password
     --sandbox               Use sandbox/preprod API endpoints
@@ -70,6 +78,7 @@ PAPER SEND / UPDATE OPTIONS ('preprint paper send' | 'preprint paper update'):
     --journal <name>        Journal or host venue title
     --type <type>           Work type (default: "preprint"; e.g., "journal-article")
     --date <YYYY[-MM[-DD]]> Publication date (default: today)
+    --dry-run               Resolve metadata and show the plan without writing anything
     -y, --yes               Skip interactive confirmation screen before sending
 EOF
     }
@@ -92,6 +101,12 @@ EOF
             get|show)
                 __preprint_conf_get "$@"
                 ;;
+            auth|login|authenticate)
+                __preprint_conf_auth "$@"
+                ;;
+            providers|capabilities|caps)
+                __preprint_providers_table
+                ;;
             rm|remove|del|delete|drop)
                 __preprint_conf_rm "$@"
                 ;;
@@ -105,7 +120,7 @@ EOF
                 if __preprint_is_provider "$sub"; then
                     __preprint_conf_get "$sub" "$@"
                 else
-                    __log "Unknown database command '$sub'. Use: preprint db <ls|set|get|rm|sync|search>" -t error -l preprint
+                    __log "Unknown database command '$sub'. Use: preprint db <ls|set|auth|providers|get|rm|sync|search>" -t error -l preprint
                     return 1
                 fi
                 ;;
@@ -129,6 +144,9 @@ EOF
                 ;;
             update|revise|upgrade)
                 __preprint_paper_update "$@"
+                ;;
+            transfer|copy|mirror)
+                __preprint_paper_transfer "$@"
                 ;;
             publish|commit)
                 __preprint_paper_publish "$@"
@@ -168,6 +186,9 @@ EOF
             paper|papers|work|works)
                 __preprint_paper_dispatch "$@"
                 ;;
+            providers|capabilities|caps)
+                __preprint_providers_table
+                ;;
             # Convenience top-level fallbacks so legacy invocations still work seamlessly
             ls|list)            __preprint_paper_ls "$@" ;;
             sync)               __preprint_sync "$@" ;;
@@ -176,6 +197,7 @@ EOF
             download|dl)        __preprint_paper_get -D "$@" ;;
             send|push)          __preprint_paper_send "$@" ;;
             update|revise)      __preprint_paper_update "$@" ;;
+            transfer|copy)      __preprint_paper_transfer "$@" ;;
             publish)            __preprint_paper_publish "$@" ;;
             drop|rm)            __preprint_paper_drop "$@" ;;
             *)
@@ -191,10 +213,10 @@ EOF
         local obj="${COMP_WORDS[1]:-}"
         local sub="${COMP_WORDS[2]:-}"
         local dbs="${PREPRINT_PROVIDERS[*]}"
-        local send_flags="-d --database -p --publish -u --update --comments -m --meta -f --from -t --title -a --author -A --abstract -c --category --msc --keywords --doi --id --url --journal --type --date -y --yes"
+        local send_flags="-d --database -p --publish -u --update --comments -m --meta -f --from -t --title -a --author -A --abstract -c --category --msc --keywords --doi --id --url --journal --type --date --dry-run -y --yes"
 
         if [[ $COMP_CWORD -eq 1 ]]; then
-            COMPREPLY=( $(compgen -W "db database paper --help -h" -- "$cur") )
+            COMPREPLY=( $(compgen -W "db database paper providers capabilities --help -h" -- "$cur") )
             return 0
         fi
 
@@ -214,13 +236,20 @@ EOF
         case "$obj" in
             db|database|conf|config)
                 if [[ $COMP_CWORD -eq 2 ]]; then
-                    COMPREPLY=( $(compgen -W "ls set get rm sync search" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "ls set auth providers capabilities get rm sync search" -- "$cur") )
                     return 0
                 fi
                 case "$sub" in
                     set|edit)
                         if [[ "$cur" == -* ]]; then
-                            COMPREPLY=( $(compgen -W "-d --database --profile --orcid --token --api-key --user --pass --sandbox --no-sandbox" -- "$cur") )
+                            COMPREPLY=( $(compgen -W "-d --database --profile --orcid --token --api-key --client-id --client-secret --redirect-uri --scope --user --pass --sandbox --no-sandbox" -- "$cur") )
+                        elif [[ $COMP_CWORD -eq 3 ]]; then
+                            COMPREPLY=( $(compgen -W "$dbs" -- "$cur") )
+                        fi
+                        ;;
+                    auth|login|authenticate)
+                        if [[ "$cur" == -* ]]; then
+                            COMPREPLY=( $(compgen -W "-d --database --client-id --client-secret --redirect-uri --scope --profile --orcid --sandbox --no-sandbox" -- "$cur") )
                         elif [[ $COMP_CWORD -eq 3 ]]; then
                             COMPREPLY=( $(compgen -W "$dbs" -- "$cur") )
                         fi
@@ -252,7 +281,7 @@ EOF
                 ;;
             paper|papers|work|works)
                 if [[ $COMP_CWORD -eq 2 ]]; then
-                    COMPREPLY=( $(compgen -W "ls send update publish drop get download" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "ls send transfer update publish drop get download" -- "$cur") )
                     return 0
                 fi
                 case "$sub" in
@@ -261,6 +290,11 @@ EOF
                             COMPREPLY=( $(compgen -W "-d --database -s --sync -S --sort -r --reverse -n --max" -- "$cur") )
                         elif [[ $COMP_CWORD -eq 3 ]]; then
                             COMPREPLY=( $(compgen -W "$dbs" -- "$cur") )
+                        fi
+                        ;;
+                    transfer|copy|mirror)
+                        if [[ "$cur" == -* ]]; then
+                            COMPREPLY=( $(compgen -W "--from --to --id --all --include-drafts --limit --filter -c --category -p --publish --dry-run -y --yes" -- "$cur") )
                         fi
                         ;;
                     send|push|add|update|revise)

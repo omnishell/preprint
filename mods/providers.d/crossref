@@ -5,6 +5,12 @@ __crossref__() {
         --aliases "cr,doi" \
         --pagination "offset" \
         --requires-file "false" \
+        --deposit "false" \
+        --update "false" \
+        --publish "false" \
+        --remove "false" \
+        --source-kind "none" \
+        --auth "none" \
         --desc "CrossRef DOI & scholarly metadata registry (REST API)"
 
     __preprint_parse_crossref() {

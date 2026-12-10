@@ -4,6 +4,12 @@ __zenodo__() {
     __preprint_register_provider "zenodo" \
         --pagination "page" \
         --requires-file "true" \
+        --deposit "true" \
+        --update "false" \
+        --publish "true" \
+        --remove "true" \
+        --source-kind "pdf" \
+        --auth "token" \
         --desc "Zenodo open research repository (stage drafts via send, publish via publish)"
 
     __preprint_zenodo_base_url() {
@@ -168,6 +174,26 @@ __zenodo__() {
                     }
                     print msg
                     exit 0
+                }
+                if (mode == "source_file") {
+                    s = raw; best = ""; bestscore = 0
+                    while (match(s, /"key"[ \t]*:[ \t]*"[^"]+"/)) {
+                        key = substr(s, RSTART, RLENGTH)
+                        sub(/^"key"[ \t]*:[ \t]*"/, "", key); sub(/"$/, "", key)
+                        rest = substr(s, RSTART)
+                        if (key ~ /\.(zip|tar\.gz|tgz|tar)$/ && key !~ /\.pdf$/ && \
+                            match(rest, /"content"[ \t]*:[ \t]*"https?:\/\/[^"]+"/)) {
+                            u = substr(rest, RSTART, RLENGTH)
+                            sub(/^"content"[ \t]*:[ \t]*"/, "", u); sub(/"$/, "", u)
+                            score = (tolower(key) ~ /(source|src|tex|latex|arxiv|manuscript)/ ? 2 : 1)
+                            if (score > bestscore) {
+                                best = u; bestscore = score
+                            }
+                        }
+                        s = substr(s, RSTART + RLENGTH)
+                    }
+                    if (best != "") { print best; exit 0 }
+                    exit 1
                 }
                 if (mode == "create") {
                     id = get_num(raw, "id")
@@ -383,6 +409,56 @@ __zenodo__() {
         fi
 
         __preprint_zenodo_fail "Unable to fetch Zenodo record '$id'"
+        return 1
+    }
+
+    __preprint_provider_zenodo_record_url() {
+        local id="${1#zenodo:}" sb host
+        [[ -z "$id" ]] && return 1
+        sb="$(__preprint_get_conf zenodo sandbox)"
+        host="https://zenodo.org"
+        if [[ "$sb" == "true" || "${ZENODO_SANDBOX:-0}" == "1" ]]; then
+            host="https://sandbox.zenodo.org"
+        fi
+        echo "${host}/records/${id}"
+    }
+
+    __preprint_provider_zenodo_fetch_source() {
+        local url="$1" dest="$2" id="" base_url token
+        [[ -z "$url" || -z "$dest" ]] && return 1
+        if [[ "$url" =~ zenodo\.org/records?/([0-9]+) ]]; then
+            id="${BASH_REMATCH[1]}"
+        elif [[ "$url" =~ 10\.(5281|5072)/zenodo\.([0-9]+) ]]; then
+            id="${BASH_REMATCH[2]}"
+        else
+            return 1
+        fi
+
+        if [[ "$url" == *sandbox.zenodo.org* || "$url" == *10.5072/zenodo.* ]]; then
+            base_url="https://sandbox.zenodo.org/api"
+        else
+            base_url="$(__preprint_zenodo_base_url)"
+        fi
+        token="$(__preprint_zenodo_token)"
+
+        __preprint_zenodo_request GET "${base_url}/records/${id}"
+        if [[ "$PREPRINT_ZENODO_HTTP_CODE" != 2* && -n "$token" ]]; then
+            __preprint_zenodo_request GET "${base_url}/deposit/depositions/${id}"
+        fi
+        [[ "$PREPRINT_ZENODO_HTTP_CODE" != 2* ]] && return 1
+
+        local source_url
+        source_url=$(__preprint_parse_zenodo_json "source_file" <<< "$PREPRINT_ZENODO_BODY") || return 1
+        [[ -z "$source_url" ]] && return 1
+
+        local -a auth=()
+        [[ -n "$token" ]] && auth=(-H "Authorization: Bearer $token")
+        if curl -fsSL --connect-timeout 5 --max-time 60 "${auth[@]}" \
+            "$source_url" -o "$dest" 2>/dev/null && \
+           [[ -s "$dest" ]] && unzip -tq "$dest" >/dev/null 2>&1; then
+            return 0
+        fi
+        rm -f "$dest"
         return 1
     }
 

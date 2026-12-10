@@ -6,6 +6,12 @@ __hexagon__() {
         --pagination "offset" \
         --requires-file "true" \
         --requires-category "true" \
+        --deposit "true" \
+        --update "true" \
+        --publish "true" \
+        --remove "true" \
+        --source-kind "tex" \
+        --auth "token" \
         --desc "Hexagon Math preprint server (OpenAPI v1.13: TeX/ZIP staging, revisions & commit)"
 
     __preprint_hexagon_base_url() {
@@ -775,6 +781,40 @@ __hexagon__() {
         fi
 
         __log "No entry found in Hexagon Math for '$id'." -t error -l preprint
+        return 1
+    }
+
+    __preprint_provider_hexagon_record_url() {
+        local id="${1#hexagon:}"
+        [[ -z "$id" ]] && return 1
+        echo "$(__preprint_hexagon_base_url)/abs/${id}"
+    }
+
+    __preprint_provider_hexagon_fetch_source() {
+        local url="$1" dest="$2" id=""
+        [[ -z "$url" || -z "$dest" ]] && return 1
+        case "$url" in
+            *hexagonmath.org/abs/*)          id="${url#*hexagonmath.org/abs/}" ;;
+            *hexagonmath.org/pdf/*)          id="${url#*hexagonmath.org/pdf/}" ;;
+            *hexagonmath.org/src/*)          id="${url#*hexagonmath.org/src/}" ;;
+            *hexagonmath.org/api/v1/works/*) id="${url#*hexagonmath.org/api/v1/works/}" ;;
+            *hexagon:*)                      id="${url#*hexagon:}" ;;
+            *) return 1 ;;
+        esac
+        id="${id%%[?#]*}"
+        id="${id%/}"
+        id="${id%.pdf}"
+        id="${id%%/*}"
+        [[ -z "$id" ]] && return 1
+
+        local base_url
+        base_url="$(__preprint_hexagon_base_url)"
+        if curl -fsSL --connect-timeout 5 --max-time 30 \
+            "${base_url}/src/${id}" -o "$dest" 2>/dev/null && \
+           [[ -s "$dest" ]] && unzip -tq "$dest" >/dev/null 2>&1; then
+            return 0
+        fi
+        rm -f "$dest"
         return 1
     }
 

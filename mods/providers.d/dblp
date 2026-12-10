@@ -4,6 +4,12 @@ __dblp__() {
     __preprint_register_provider "dblp" \
         --pagination "offset" \
         --requires-file "false" \
+        --deposit "false" \
+        --update "false" \
+        --publish "false" \
+        --remove "false" \
+        --source-kind "none" \
+        --auth "none" \
         --desc "DBLP Computer Science Bibliography (XML Search & Author PID feeds)"
 
     __preprint_parse_dblp_xml() {

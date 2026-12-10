@@ -5,6 +5,12 @@ __openalex__() {
         --aliases "oa,open-alex" \
         --pagination "page" \
         --requires-file "false" \
+        --deposit "false" \
+        --update "false" \
+        --publish "false" \
+        --remove "false" \
+        --source-kind "none" \
+        --auth "none" \
         --desc "OpenAlex global scholarly catalog (250M+ works, author profiles, OA PDFs)"
 
     __preprint_parse_openalex() {

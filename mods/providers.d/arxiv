@@ -5,6 +5,12 @@ __arxiv__() {
         --pagination "offset" \
         --requires-file "true" \
         --requires-category "true" \
+        --deposit "true" \
+        --update "true" \
+        --publish "false" \
+        --remove "false" \
+        --source-kind "tex-or-pdf" \
+        --auth "basic,token" \
         --desc "arXiv.org e-Print archive (Atom API & SWORD deposit / version replacement)"
 
     __preprint_parse_arxiv_atom() {
@@ -246,6 +252,60 @@ __arxiv__() {
     __preprint_provider_arxiv_get() {
         local id="${1#arXiv:}"
         curl -sSL "https://export.arxiv.org/api/query?id_list=${id}" | __preprint_parse_arxiv_atom "detailed" || echo "No entry found for '$id'."
+    }
+
+    __preprint_provider_arxiv_record_url() {
+        local id="${1#arXiv:}"
+        [[ -z "$id" ]] && return 1
+        echo "https://arxiv.org/abs/${id}"
+    }
+
+    __preprint_provider_arxiv_fetch_source() {
+        local url="$1" dest="$2" id=""
+        [[ -z "$url" || -z "$dest" ]] && return 1
+        case "$url" in
+            *arxiv.org/abs/*)          id="${url#*arxiv.org/abs/}" ;;
+            *arxiv.org/pdf/*)          id="${url#*arxiv.org/pdf/}" ;;
+            *doi.org/10.48550/arXiv.*) id="${url#*doi.org/10.48550/arXiv.}" ;;
+            *doi.org/10.48550/arxiv.*) id="${url#*doi.org/10.48550/arxiv.}" ;;
+            *) return 1 ;;
+        esac
+        id="${id%%[?#]*}"
+        id="${id%/}"
+        id="${id%.pdf}"
+        id="${id%v[0-9]*}"
+        [[ -z "$id" ]] && return 1
+
+        local tmp_dir eprint work
+        tmp_dir=$(mktemp -d) || return 1
+        eprint="$tmp_dir/eprint"
+        work="$tmp_dir/src"
+        mkdir -p "$work"
+
+        if ! curl -fsSL --connect-timeout 5 --max-time 60 \
+            -A "omni-preprint/1.0 (+https://github.com/omnishell/preprint)" \
+            "https://arxiv.org/e-print/${id}" -o "$eprint" 2>/dev/null; then
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+
+        if ! tar -xzf "$eprint" -C "$work" 2>/dev/null; then
+            if gzip -dc "$eprint" > "$work/main.tex" 2>/dev/null; then
+                :
+            else
+                rm -rf "$tmp_dir"
+                return 1
+            fi
+        fi
+
+        (cd "$work" && zip -qr "$dest" . -x "*.aux" "*.log" "*.out" 2>/dev/null)
+        if [[ -s "$dest" ]] && unzip -Z1 "$dest" 2>/dev/null | grep -qi '\.tex$'; then
+            rm -rf "$tmp_dir"
+            return 0
+        fi
+        rm -rf "$tmp_dir"
+        rm -f "$dest"
+        return 1
     }
 
     __preprint_provider_arxiv_resolve_url() {

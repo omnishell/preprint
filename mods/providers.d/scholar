@@ -5,6 +5,12 @@ __scholar__() {
         --aliases "gscholar,google-scholar,googlescholar" \
         --pagination "offset" \
         --requires-file "false" \
+        --deposit "true" \
+        --update "true" \
+        --publish "false" \
+        --remove "true" \
+        --source-kind "none" \
+        --auth "token" \
         --desc "Google Scholar (Author profile scraping, search, & local BibTeX profile sync)"
 
     __preprint_scholar_store() {
@@ -277,6 +283,23 @@ __scholar__() {
         fi
     }   
 
+    __preprint_provider_scholar_record_url() {
+        local id="$1" store url doi
+        [[ -z "$id" ]] && return 1
+        store="$(__preprint_scholar_store)"
+        [[ -f "$store" ]] || return 1
+        IFS=$'\t' read -r doi url < <(LC_ALL=C awk -F'\t' -v id="$id" '$1 == id { print $6 "\t" $7; exit }' "$store")
+        if [[ -n "$url" && "$url" != "-" ]]; then
+            echo "$url"
+            return 0
+        fi
+        if [[ -n "$doi" && "$doi" != "-" ]]; then
+            echo "https://doi.org/${doi}"
+            return 0
+        fi
+        return 1
+    }
+
     __preprint_provider_scholar_download() {
         local id="$1" out_path="${2:-}"
         local store="$(__preprint_scholar_store)"
@@ -314,6 +337,34 @@ __scholar__() {
         return 1
     }
 
+    __preprint_scholar_write_entry() {
+        local id="$1" date="$2" title="$3" author="$4" journal="$5" doi="$6" url="$7" abstract="$8"
+        [[ -z "$id" ]] && return 1
+
+        local store; store="$(__preprint_scholar_store)"
+        mkdir -p "${store%/*}"
+        local tmp="${store}.tmp"
+
+        # TSV fields must never contain literal tabs or newlines.
+        date="${date//$'\t'/ }"; date="${date//$'\n'/ }"
+        title="${title//$'\t'/ }"; title="${title//$'\n'/ }"
+        author="${author//$'\t'/ }"; author="${author//$'\n'/ }"
+        journal="${journal//$'\t'/ }"; journal="${journal//$'\n'/ }"
+        doi="${doi//$'\t'/ }"; doi="${doi//$'\n'/ }"
+        url="${url//$'\t'/ }"; url="${url//$'\n'/ }"
+        abstract="${abstract//$'\t'/ }"; abstract="${abstract//$'\n'/ }"
+
+        if [[ -f "$store" ]]; then
+            LC_ALL=C awk -F'\t' -v id="$id" '$1 != id { print $0 }' "$store" > "$tmp"
+        else
+            : > "$tmp"
+        fi
+        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+            "$id" "$date" "$title" "$author" "$journal" "$doi" "$url" "$abstract" >> "$tmp"
+        mv "$tmp" "$store"
+        __preprint_scholar_bib_export
+    }
+
     __preprint_provider_scholar_send() {
         local file="$PREPRINT_SEND_FILE" title="$PREPRINT_SEND_TITLE" author="$PREPRINT_SEND_AUTHOR"
         local abstract="$PREPRINT_SEND_ABSTRACT" pub_date="$PREPRINT_SEND_DATE"
@@ -328,20 +379,62 @@ __scholar__() {
         [[ -z "$pub_date" ]] && printf -v pub_date "%(%Y-%m-%d)T" -1
         [[ -z "$abstract" ]] && abstract="-"
 
-        local store="$(__preprint_scholar_store)"
         local entry_id="gs_$(date +%s)"
         [[ -n "${PREPRINT_SEND_EXT_IDS[arxiv]:-}" ]] && entry_id="arxiv:${PREPRINT_SEND_EXT_IDS[arxiv]}"
         [[ "$doi" != "-" ]] && entry_id="doi:${doi//\//_}"
 
-        # Clean tabs/newlines
-        title="${title//$'\t'/ }"; title="${title//$'\n'/ }"
-        author="${author//$'\t'/ }"; abstract="${abstract//$'\t'/ }"; abstract="${abstract//$'\n'/ }"
+        __preprint_scholar_write_entry "$entry_id" "$pub_date" "$title" "$author" "$journal" "$doi" "$url" "$abstract"
 
-        printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-            "$entry_id" "$pub_date" "$title" "$author" "$journal" "$doi" "$url" "$abstract" >> "$store"
-        __preprint_scholar_bib_export
-
+        local store="$(__preprint_scholar_store)"
         __log "Added '$title' [$entry_id] to Google Scholar profile store ($store)." -t success -l preprint
+        __log "Updated BibTeX export for Google Scholar import at: ${store%.tsv}.bib" -t info -l preprint
+    }
+
+    __preprint_provider_scholar_update() {
+        local id="$1"
+        [[ -z "$id" ]] && { __log "Entry ID required to update a Google Scholar profile entry." -t error -l preprint; return 1; }
+
+        local store="$(__preprint_scholar_store)"
+        if [[ ! -f "$store" ]]; then
+            __log "No local Google Scholar entries found in $store." -t error -l preprint
+            return 1
+        fi
+        local old_row
+        old_row=$(LC_ALL=C awk -F'\t' -v id="$id" '$1 == id { print; exit }' "$store")
+        if [[ -z "$old_row" ]]; then
+            __log "Entry '$id' not found in the local Google Scholar store (remote scraped entries must be edited in Google Scholar)." -t error -l preprint
+            return 1
+        fi
+
+        local _ old_date old_title old_author old_journal old_doi old_url old_abstract
+        IFS=$'\t' read -r _ old_date old_title old_author old_journal old_doi old_url old_abstract <<< "$old_row"
+
+        local file="$PREPRINT_SEND_FILE" title="$PREPRINT_SEND_TITLE" author="$PREPRINT_SEND_AUTHOR"
+        local abstract="$PREPRINT_SEND_ABSTRACT" pub_date="$PREPRINT_SEND_DATE"
+        local journal="${PREPRINT_SEND_JOURNAL:-}" doi="${PREPRINT_SEND_DOI:-}" url="${PREPRINT_SEND_URL:-}"
+
+        [[ -z "$title" && -n "$file" ]] && title="$(basename "${file%.*}")"
+        [[ -z "$title" ]] && title="$old_title"
+        [[ -z "$author" ]] && author="$old_author"
+        [[ -z "$abstract" ]] && abstract="$old_abstract"
+        if [[ "${PREPRINT_SEND_DATE_EXPLICIT:-0}" != "1" && -n "$old_date" ]]; then
+            pub_date="$old_date"
+        fi
+        [[ -z "$pub_date" ]] && pub_date="$old_date"
+        [[ -z "$journal" ]] && journal="$old_journal"
+        [[ -z "$doi" ]] && doi="$old_doi"
+        [[ -z "$url" ]] && url="$old_url"
+
+        [[ -z "$title" ]] && { __log "Google Scholar entry '$id' has no title." -t error -l preprint; return 1; }
+        [[ -z "$author" ]] && author="${USER:-Anonymous}"
+        [[ -z "$pub_date" ]] && printf -v pub_date "%(%Y-%m-%d)T" -1
+        [[ -z "$abstract" ]] && abstract="-"
+        [[ -z "$journal" ]] && journal="-"
+        [[ -z "$doi" ]] && doi="-"
+        [[ -z "$url" ]] && url="-"
+
+        __preprint_scholar_write_entry "$id" "$pub_date" "$title" "$author" "$journal" "$doi" "$url" "$abstract"
+        __log "Updated '$title' [$id] in Google Scholar profile store ($store)." -t success -l preprint
         __log "Updated BibTeX export for Google Scholar import at: ${store%.tsv}.bib" -t info -l preprint
     }
 
@@ -354,20 +447,16 @@ __scholar__() {
             return 1
         fi
         local tmp="${store}.tmp"
-        local removed=0
-        while IFS= read -r line || [[ -n "$line" ]]; do
-            if [[ "${line%%$'\t'*}" == "$id" ]]; then
-                removed=1
-            else
-                printf "%s\n" "$line" >> "$tmp"
-            fi
-        done < "$store"
-        mv "$tmp" "$store"
-        __preprint_scholar_bib_export
-
-        if (( removed == 1 )); then
+        if LC_ALL=C awk -F'\t' -v id="$id" '
+            $1 == id { removed = 1; next }
+            { print }
+            END { exit (removed ? 0 : 1) }
+        ' "$store" > "$tmp"; then
+            mv "$tmp" "$store"
+            __preprint_scholar_bib_export
             __log "Removed '$id' from Google Scholar profile store and updated ${store%.tsv}.bib." -t success -l preprint
         else
+            rm -f "$tmp"
             __log "Entry '$id' not found in local Google Scholar store (remote scraped entries must be deleted in Google Scholar UI)." -t warning -l preprint
             return 1
         fi
