@@ -742,12 +742,20 @@ EOF
     }
 
     __preprint_xml_escape() {
-        local s="$1"
+        local s="$1" patsub_was_on=0
+        # Bash 5.2+ enables patsub_replacement by default, which treats '&' in
+        # the replacement text as the matched substring. That would turn
+        # '<' + '&lt;' into '<lt;' and emit invalid XML, so disable it here.
+        if shopt -q patsub_replacement 2>/dev/null; then
+            patsub_was_on=1
+            shopt -u patsub_replacement
+        fi
         s="${s//&/&amp;}"
         s="${s//</&lt;}"
         s="${s//>/&gt;}"
         s="${s//\"/&quot;}"
         s="${s//\'/&apos;}"
+        (( patsub_was_on )) && shopt -s patsub_replacement
         printf '%s' "$s"
     }
 

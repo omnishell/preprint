@@ -10,7 +10,7 @@ __arxiv__() {
         --publish "false" \
         --remove "false" \
         --source-kind "tex-or-pdf" \
-        --auth "basic,token" \
+        --auth "basic" \
         --desc "arXiv.org e-Print archive (Atom API & SWORD deposit / version replacement)"
 
     __preprint_parse_arxiv_atom() {
@@ -354,29 +354,139 @@ __arxiv__() {
         curl -sSL "https://export.arxiv.org/api/query?search_query=${query_str}&sortBy=submittedDate&sortOrder=${arxiv_order}&start=${start}&max_results=${max}" | __preprint_parse_arxiv_atom "compact" || echo "No entries found."
     }
 
+    __preprint_arxiv_sword_collection_for_category() {
+        local svc_file="$1" cat="$2"
+        LC_ALL=C awk -v cat="$cat" '
+            /<collection[^>]*href="/ {
+                if (match($0, /href="[^"]+"/)) {
+                    href = substr($0, RSTART + 6, RLENGTH - 7)
+                    in_coll = 1
+                }
+            }
+            in_coll {
+                line = $0
+                while (match(line, /term="[^"]+"/)) {
+                    t = substr(line, RSTART + 6, RLENGTH - 7)
+                    sub(/^.*\//, "", t)
+                    if (t == cat) { print href; exit }
+                    line = substr(line, RSTART + RLENGTH)
+                }
+            }
+            /<\/collection>/ { in_coll = 0; href = "" }
+        ' "$svc_file"
+    }
+
+    # arXiv SWORD is a proxy-deposit API. A 401 from its Apache realm means the
+    # account has not been enabled for SWORD, or the Basic-auth username is
+    # wrong; normal arxiv.org login credentials alone are not sufficient.
+    __preprint_arxiv_sword_servicedocument_error() {
+        local code="$1" body="$2"
+        if [[ "$code" == "401" ]]; then
+            __log "arXiv SWORD rejected the credentials (HTTP 401)." -t error -l preprint
+            __log "SWORD is arXiv's proxy-deposit API and is not enabled for normal author accounts; a valid arxiv.org login is not enough." -t error -l preprint
+            __log "Request SWORD/proxy access from arXiv user support: https://arxiv.org/support/general_help" -t info -l preprint
+            __log "If access was already granted, set the arXiv username shown at https://arxiv.org/user/ (SWORD Basic auth is case-sensitive and may not accept an email address):" -t info -l preprint
+            __log "  preprint database set arxiv --user <arxiv_username> --pass <password>" -t info -l preprint
+        fi
+        [[ -n "$body" && "$body" != *"<html"* && "$body" != *"<!DOCTYPE HTML"* ]] && printf '%s\n' "$body" >&2
+    }
+
+    __preprint_arxiv_sword_report_error() {
+        local code="$1" body="$2"
+        local err_code err_summary
+        err_code=$(LC_ALL=C awk 'match($0, /<arxiv:errorcode>[^<]+<\/arxiv:errorcode>/) { s = substr($0, RSTART, RLENGTH); sub(/^.*>/, "", s); sub(/<.*$/, "", s); print s; exit }' <<< "$body")
+        err_summary=$(LC_ALL=C awk 'match($0, /<summary[^>]*>[^<]*<\/summary>/) { s = substr($0, RSTART, RLENGTH); sub(/^<summary[^>]*>/, "", s); sub(/<\/summary>$/, "", s); print s; exit }' <<< "$body")
+        [[ -n "$err_code" ]] && __log "arXiv SWORD error code: $err_code" -t error -l preprint
+        [[ -n "$err_summary" ]] && __log "arXiv SWORD: $err_summary" -t error -l preprint
+        [[ -n "$body" && "$body" != *"<html"* && "$body" != *"<!DOCTYPE HTML"* ]] && printf '%s\n' "$body" >&2
+    }
+
     __preprint_arxiv_sword_submit() {
         local replace_id="${1:-}"
         local file="$PREPRINT_SEND_FILE" meta="$PREPRINT_SEND_META" title="$PREPRINT_SEND_TITLE"
         local author="$PREPRINT_SEND_AUTHOR" abstract="$PREPRINT_SEND_ABSTRACT" category="$PREPRINT_SEND_CATEGORY"
         local comments="${PREPRINT_SEND_COMMENTS:-}" doi="${PREPRINT_SEND_DOI:-}" journal="${PREPRINT_SEND_JOURNAL:-}"
-        local msc="${PREPRINT_SEND_MSC:-}"
+        local msc="${PREPRINT_SEND_MSC:-}" affiliations="${PREPRINT_SEND_AFFILIATIONS:-}" emails="${PREPRINT_SEND_EMAILS:-}"
 
-        local user pass token
+        local user pass
         user="${ARXIV_USER:-$(__preprint_get_conf arxiv user)}"
         pass="${ARXIV_PASS:-$(__preprint_get_conf arxiv pass)}"
-        token="${ARXIV_TOKEN:-$(__preprint_get_conf arxiv token)}"
 
-        local auth_args=()
-        if [[ -n "$token" ]]; then
-            auth_args=(-H "Authorization: Bearer $token")
-        elif [[ -n "$user" && -n "$pass" ]]; then
-            auth_args=(-u "${user}:${pass}")
-        else
-            __log "arXiv credentials missing. Run: preprint db set arxiv --user <user> --pass <pass> (or --token <token>)" -t error -l preprint
+        if [[ -z "$user" || -z "$pass" ]]; then
+            __log "arXiv SWORD requires HTTP Basic credentials. Configure them with: preprint database set arxiv --user <arxiv_username> --pass <password>" -t error -l preprint
+            return 1
+        fi
+        # SWORD only supports HTTP Basic auth. Bearer tokens are accepted by
+        # other arXiv APIs but not by the deposit endpoint.
+        local -a auth_args=(-u "${user}:${pass}")
+
+        if [[ -z "${category//[[:space:]]/}" ]]; then
+            __log "arXiv requires a primary category (e.g. --category math.AG)." -t error -l preprint
             return 1
         fi
 
-        local tmp_dir="$(mktemp -d)"
+        local clean_id=""
+        if [[ -n "$replace_id" ]]; then
+            clean_id="${replace_id#arXiv:}"
+            clean_id="${clean_id%v[0-9]*}"
+        fi
+
+        local raw_meta=0
+        __preprint_is_raw_payload_meta "$meta" && raw_meta=1
+
+        local tmp_dir
+        tmp_dir="$(mktemp -d)"
+
+        # The service document is tailored to the authenticated user and lists
+        # the collections/categories that account may deposit to.
+        local svc_file="$tmp_dir/servicedocument.xml"
+        local svc_resp svc_code svc_body
+        __log "Querying arXiv SWORD service document for category '$category'..." -t info -l preprint
+        svc_resp=$(curl -sS -w "\n%{http_code}" "${auth_args[@]}" \
+            --connect-timeout 10 --max-time 60 \
+            "https://arxiv.org/sword-app/servicedocument" 2>&1)
+        svc_code="${svc_resp##*$'\n'}"
+        svc_body="${svc_resp%$'\n'*}"
+        printf '%s\n' "$svc_body" > "$svc_file"
+
+        if [[ "$svc_code" != "200" ]]; then
+            __log "arXiv SWORD service discovery failed (HTTP $svc_code)." -t error -l preprint
+            __preprint_arxiv_sword_servicedocument_error "$svc_code" "$svc_body"
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+
+        local col_url
+        col_url="$(__preprint_arxiv_sword_collection_for_category "$svc_file" "$category")"
+        if [[ -z "$col_url" ]]; then
+            local archive="${category%%.*}"
+            [[ "$archive" == "$category" ]] && archive="$category"
+            archive="${archive%%/*}"
+            col_url="https://arxiv.org/sword-app/${archive}-collection"
+            __log "Category '$category' is not listed in this account's SWORD service document; trying '$col_url'." -t warning -l preprint
+        fi
+        [[ "$col_url" == http* ]] || col_url="https://arxiv.org/sword-app/${col_url#/}"
+
+        # SWORD requires at least one contributor email (the corresponding
+        # author) in the metadata wrapper.
+        local contact_email=""
+        local -a email_arr=()
+        IFS=';' read -ra email_arr <<< "$emails"
+        local em
+        for em in "${email_arr[@]}"; do
+            em="${em#"${em%%[![:space:]]*}"}"
+            em="${em%"${em##*[![:space:]]}"}"
+            [[ -n "$em" ]] && { contact_email="$em"; break; }
+        done
+        [[ -z "$contact_email" && "$user" == *"@"* ]] && contact_email="$user"
+        if [[ -z "$contact_email" && $raw_meta -eq 0 ]]; then
+            __log "arXiv SWORD requires a contact email for the corresponding author. Pass --email <address> or add 'email: <address>' to the metadata file." -t error -l preprint
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+
+        # Package the source material once; the same media resource is used by
+        # both new deposits and version replacements.
         local media_zip="$tmp_dir/media_files.zip"
         if [[ -d "$file" ]]; then
             (cd "$file" && zip -qr "$media_zip" . -x "*.git*" "*.aux" "*.log" "*.out")
@@ -387,145 +497,163 @@ __arxiv__() {
             (cd "$tmp_dir" && zip -qr "$media_zip" "$(basename "$file")")
         fi
 
+        __log "Step 1/2: Depositing media package to arXiv SWORD collection '$col_url'..." -t info -l preprint
+        local media_resp media_code media_body media_href
+        media_resp=$(curl -sS -w "\n%{http_code}" -X POST "${auth_args[@]}" \
+            -H "Content-Type: application/zip" \
+            -H "Content-Disposition: attachment; filename=\"$(basename "$media_zip")\"" \
+            --connect-timeout 10 --max-time 600 \
+            --data-binary @"$media_zip" \
+            "$col_url" 2>&1)
+        media_code="${media_resp##*$'\n'}"
+        media_body="${media_resp%$'\n'*}"
+        media_href=""
+
+        if [[ "$media_code" =~ ^20[012]$ ]]; then
+            media_href=$(LC_ALL=C awk '
+                {
+                    line = $0
+                    while (match(line, /<link[^>]*>/)) {
+                        tag = substr(line, RSTART, RLENGTH)
+                        if (tag ~ /rel="edit-media"/ && match(tag, /href="[^"]+"/)) {
+                            print substr(tag, RSTART + 6, RLENGTH - 7)
+                            exit
+                        }
+                        line = substr(line, RSTART + RLENGTH)
+                    }
+                }
+            ' <<< "$media_body")
+            if [[ -z "$media_href" ]]; then
+                media_href=$(LC_ALL=C awk 'match($0, /<content[^>]*src="[^"]+"/) { s = substr($0, RSTART, RLENGTH); sub(/^.*src="/, "", s); sub(/"$/, "", s); print s; exit }' <<< "$media_body")
+            fi
+        fi
+
+        if [[ ! "$media_code" =~ ^20[012]$ ]]; then
+            __log "arXiv SWORD media deposit failed (HTTP $media_code)." -t error -l preprint
+            __preprint_arxiv_sword_report_error "$media_code" "$media_body"
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+        if [[ -z "$media_href" ]]; then
+            __log "arXiv accepted the media deposit (HTTP $media_code) but returned no edit-media link; cannot build the metadata wrapper." -t error -l preprint
+            printf '%s\n' "$media_body" >&2
+            rm -rf "$tmp_dir"
+            return 1
+        fi
+
+        local esc_title esc_abs esc_cat_uri esc_media_href esc_depositor
+        esc_title=$(__preprint_xml_escape "$title")
+        esc_abs=$(__preprint_xml_escape "$abstract")
+        esc_cat_uri=$(__preprint_xml_escape "https://arxiv.org/terms/arXiv/${category}")
+        esc_media_href=$(__preprint_xml_escape "$media_href")
+
+        local -a author_arr=() aff_arr=()
+        IFS=';' read -ra author_arr <<< "$author"
+        IFS=';' read -ra aff_arr <<< "$affiliations"
+
+        local contributors_xml="" idx a a_aff a_em
+        for (( idx=0; idx<${#author_arr[@]}; idx++ )); do
+            a="${author_arr[$idx]}"
+            a="${a#"${a%%[![:space:]]*}"}"
+            a="${a%"${a##*[![:space:]]}"}"
+            [[ -z "$a" ]] && continue
+            a_aff="${aff_arr[$idx]:-}"
+            a_aff="${a_aff#"${a_aff%%[![:space:]]*}"}"
+            a_aff="${a_aff%"${a_aff##*[![:space:]]}"}"
+            a_em="${email_arr[$idx]:-}"
+            a_em="${a_em#"${a_em%%[![:space:]]*}"}"
+            a_em="${a_em%"${a_em##*[![:space:]]}"}"
+            [[ -z "$a_em" && $idx -eq 0 ]] && a_em="$contact_email"
+            contributors_xml+="  <contributor>"$'\n'
+            contributors_xml+="    <name>$(__preprint_xml_escape "$a")</name>"$'\n'
+            [[ -n "$a_em" ]] && contributors_xml+="    <email>$(__preprint_xml_escape "$a_em")</email>"$'\n'
+            [[ -n "$a_aff" ]] && contributors_xml+="    <arxiv:affiliation>$(__preprint_xml_escape "$a_aff")</arxiv:affiliation>"$'\n'
+            contributors_xml+="  </contributor>"$'\n'
+        done
+
+        if [[ -z "$contributors_xml" && -n "$contact_email" ]]; then
+            contributors_xml="  <contributor>"$'\n'"    <name>$(__preprint_xml_escape "$contact_email")</name>"$'\n'"    <email>$(__preprint_xml_escape "$contact_email")</email>"$'\n'"  </contributor>"$'\n'
+        fi
+
+        local depositor="$user"
+        if [[ "$depositor" == *"@"* ]]; then
+            depositor="${author_arr[0]:-$user}"
+            depositor="${depositor#"${depositor%%[![:space:]]*}"}"
+            depositor="${depositor%"${depositor##*[![:space:]]}"}"
+        fi
+        esc_depositor=$(__preprint_xml_escape "$depositor")
+
         local extra_arxiv_xml=""
         [[ -n "$comments" ]] && extra_arxiv_xml+="  <arxiv:comment>$(__preprint_xml_escape "$comments")</arxiv:comment>"$'\n'
         [[ -n "$doi" ]]      && extra_arxiv_xml+="  <arxiv:doi>$(__preprint_xml_escape "$doi")</arxiv:doi>"$'\n'
         [[ -n "$journal" ]]  && extra_arxiv_xml+="  <arxiv:journal_ref>$(__preprint_xml_escape "$journal")</arxiv:journal_ref>"$'\n'
         [[ -n "$msc" ]]      && extra_arxiv_xml+="  <arxiv:msc_class>$(__preprint_xml_escape "$msc")</arxiv:msc_class>"$'\n'
 
-        local esc_title esc_abs esc_cat authors_xml=""
-        esc_title=$(__preprint_xml_escape "$title")
-        esc_abs=$(__preprint_xml_escape "$abstract")
-        esc_cat=$(__preprint_xml_escape "$category")
-
-        local IFS=';' a
-        for a in $author; do
-            a="${a#"${a%%[![:space:]]*}"}"
-            a="${a%"${a##*[![:space:]]}"}"
-            [[ -z "$a" ]] && continue
-            authors_xml+="  <author><name>$(__preprint_xml_escape "$a")</name></author>"$'\n'
-        done
-
-        # A. REPLACEMENT FLOW ('preprint paper update' / 'preprint paper send -u <id>'):
-        # 1) Deposit updated media ZIP to SWORD collection to obtain edit-media link
-        # 2) PUT Atom wrapper referencing that media resource to /sword-app/edit/<id>
-        if [[ -n "$replace_id" ]]; then
-            local clean_id="${replace_id#arXiv:}"
-            clean_id="${clean_id%v[0-9]*}"
-            local col_url="https://arxiv.org/sword-app/${category}"
-
-            __log "Step 1/2: Uploading replacement media archive to arXiv SWORD ($col_url)..." -t info -l preprint
-            local m_resp m_code m_body media_href=""
-            m_resp=$(curl -sS -w "\n%{http_code}" "${auth_args[@]}" \
-                -H "Content-Type: application/zip" \
-                -H "Content-Disposition: filename=$(basename "$media_zip")" \
-                --data-binary @"$media_zip" \
-                "$col_url" 2>&1)
-            m_code="${m_resp##*$'\n'}"
-            m_body="${m_resp%$'\n'*}"
-
-            if [[ "$m_code" =~ ^20[012]$ ]]; then
-                media_href=$(LC_ALL=C awk 'match($0, /rel="edit-media"[^>]*href="[^"]+"/) { s = substr($0, RSTART, RLENGTH); sub(/^.*href="/, "", s); sub(/"$/, "", s); print s; exit }' <<< "$m_body")
+        local wrapper_xml="$tmp_dir/atom.xml"
+        if [[ $raw_meta -eq 1 ]]; then
+            cp "$meta" "$wrapper_xml"
+            if ! grep -q 'rel="related"' "$wrapper_xml"; then
+                LC_ALL=C awk -v href="$media_href" '
+                    !done && /<\/entry>/ {
+                        print "  <link href=\"" href "\" type=\"application/zip\" rel=\"related\"/>"
+                        done = 1
+                    }
+                    { print }
+                ' "$wrapper_xml" > "$wrapper_xml.tmp" && mv "$wrapper_xml.tmp" "$wrapper_xml"
             fi
-
-            local wrapper_xml="$tmp_dir/wrapper.xml"
-            if __preprint_is_raw_payload_meta "$meta"; then
-                cp "$meta" "$wrapper_xml"
-            else
-                local link_tag=""
-                [[ -n "$media_href" ]] && link_tag="  <link rel=\"related\" href=\"$(__preprint_xml_escape "$media_href")\" type=\"application/zip\" />"
-                cat > "$wrapper_xml" <<EOF
+        else
+            local entry_uuid entry_updated
+            entry_uuid="$(cat /proc/sys/kernel/random/uuid 2>/dev/null || date +%s%N)"
+            printf -v entry_updated "%(%Y-%m-%dT%H:%M:%SZ)T" -1
+            cat > "$wrapper_xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
 <entry xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+  <id>urn:uuid:${entry_uuid}</id>
+  <updated>${entry_updated}</updated>
   <title>${esc_title}</title>
   <summary>${esc_abs}</summary>
-${authors_xml%$'\n'}
-  <arxiv:primary_category term="${esc_cat}" />
-${extra_arxiv_xml}${link_tag}
+  <author>
+    <name>${esc_depositor}</name>
+  </author>
+${contributors_xml%$'\n'}
+  <arxiv:primary_category term="${esc_cat_uri}" scheme="https://arxiv.org/terms/arXiv/" />
+${extra_arxiv_xml}  <link href="${esc_media_href}" type="application/zip" rel="related" />
 </entry>
 EOF
-            fi
+        fi
 
-            local edit_url="https://arxiv.org/sword-app/edit/${clean_id}"
-            __log "Step 2/2: Submitting replacement wrapper via PUT to '$edit_url'..." -t info -l preprint
-            local resp http_code body
-            if [[ -n "$media_href" ]]; then
-                resp=$(curl -sS -w "\n%{http_code}" -X PUT "${auth_args[@]}" \
-                    -H "Content-Type: application/atom+xml;type=entry" \
-                    --data-binary @"$wrapper_xml" \
-                    "$edit_url" 2>&1)
-            else
-                # Direct SimpleZip fallback if collection endpoint requires single-package replacement
-                cp "$wrapper_xml" "$tmp_dir/atom.xml"
-                local full_zip="$tmp_dir/arxiv_replacement.zip"
-                (cd "$tmp_dir" && zip -qr "$full_zip" . -x "media_files.zip" "wrapper.xml" "arxiv_replacement.zip")
-                resp=$(curl -sS -w "\n%{http_code}" -X PUT "${auth_args[@]}" \
-                    -H "Content-Type: application/zip" \
-                    -H "Packaging: http://purl.org/net/sword/package/SimpleZip" \
-                    --data-binary @"$full_zip" \
-                    "$edit_url" 2>&1)
-            fi
+        local target_url http_method success_label
+        if [[ -n "$clean_id" ]]; then
+            target_url="https://arxiv.org/sword-app/edit/${clean_id}"
+            http_method="PUT"
+            success_label="replacement for '$clean_id'"
+        else
+            target_url="$col_url"
+            http_method="POST"
+            success_label="deposit"
+        fi
 
+        __log "Step 2/2: Submitting metadata wrapper via ${http_method} to '$target_url'..." -t info -l preprint
+        local wrap_resp wrap_code wrap_body
+        wrap_resp=$(curl -sS -w "\n%{http_code}" -X "$http_method" "${auth_args[@]}" \
+            -H "Content-Type: application/atom+xml;type=entry" \
+            --connect-timeout 10 --max-time 120 \
+            --data-binary @"$wrapper_xml" \
+            "$target_url" 2>&1)
+        wrap_code="${wrap_resp##*$'\n'}"
+        wrap_body="${wrap_resp%$'\n'*}"
+
+        if [[ "$wrap_code" =~ ^20[012]$ ]]; then
+            __log "arXiv ${success_label} accepted (HTTP $wrap_code)." -t success -l preprint
+            printf '%s\n' "$wrap_body"
             rm -rf "$tmp_dir"
-            http_code="${resp##*$'\n'}"
-            body="${resp%$'\n'*}"
-            if [[ "$http_code" =~ ^20[012]$ ]]; then
-                __log "arXiv version replacement for '$clean_id' succeeded (HTTP $http_code)." -t success -l preprint
-                echo "$body"
-                return 0
-            else
-                __log "arXiv version replacement for '$clean_id' failed (HTTP $http_code)." -t error -l preprint
-                echo "$body" >&2
-                return 1
-            fi
+            return 0
         fi
 
-        # B. NEW DEPOSIT FLOW ('preprint paper send')
-        local upload_zip="$tmp_dir/arxiv_submission.zip"
-        if __preprint_is_raw_payload_meta "$meta"; then
-            cp "$meta" "$tmp_dir/atom.xml"
-        else
-            cat > "$tmp_dir/atom.xml" <<EOF
-<?xml version="1.0" encoding="utf-8"?>
-<entry xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
-  <title>${esc_title}</title>
-  <summary>${esc_abs}</summary>
-${authors_xml%$'\n'}
-  <arxiv:primary_category term="${esc_cat}" />
-  <category term="${esc_cat}" scheme="http://arxiv.org/schemas/atom" />
-${extra_arxiv_xml%$'\n'}
-</entry>
-EOF
-        fi
-
-        rm -f "$media_zip"
-        if [[ -d "$file" ]]; then
-            cp -r "$file"/. "$tmp_dir/"
-        elif [[ "$file" == *.zip ]]; then
-            unzip -q "$file" -d "$tmp_dir"
-        fi
-        (cd "$tmp_dir" && zip -qr "$upload_zip" . -x "arxiv_submission.zip" "*.git*" "*.aux" "*.log" "*.out")
-
-        __log "Submitting package '$upload_zip' to arXiv SWORD API..." -t info -l preprint
-        local resp http_code
-        resp=$(curl -sS -w "\n%{http_code}" "${auth_args[@]}" \
-            -H "Content-Type: application/zip" \
-            -H "Content-Disposition: filename=$(basename "$upload_zip")" \
-            -H "Packaging: http://purl.org/net/sword/package/SimpleZip" \
-            --data-binary @"$upload_zip" \
-            "https://arxiv.org/sword-app/deposit" 2>&1)
-
+        __log "arXiv SWORD ${success_label} failed (HTTP $wrap_code)." -t error -l preprint
+        __preprint_arxiv_sword_report_error "$wrap_code" "$wrap_body"
         rm -rf "$tmp_dir"
-        http_code="${resp##*$'\n'}"
-        local body="${resp%$'\n'*}"
-        if [[ "$http_code" =~ ^20[012]$ ]]; then
-            __log "arXiv deposit succeeded (HTTP $http_code)." -t success -l preprint
-            echo "$body"
-        else
-            __log "arXiv deposit failed (HTTP $http_code)." -t error -l preprint
-            echo "$body" >&2
-            return 1
-        fi
+        return 1
     }
 
     __preprint_provider_arxiv_send() {

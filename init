@@ -325,7 +325,12 @@ EOF
         esac
     }
 
+    __preprint__.__aliases__() {
+        alias pp="preprint"
+    }
+
     __preprint__.__init__() {
+        __aliases preprint
         __compl preprint
     }
 }

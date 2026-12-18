@@ -67,6 +67,14 @@ preprint db providers
 # Configure arXiv profile / SWORD credentials
 preprint database set arxiv --profile <author_id> [--orcid <orcid_id>] [--user <user>] [--pass <pass>]
 
+# NOTE: `preprint send/update -d arxiv` uses arXiv's SWORD deposit API, which
+# arXiv restricts to approved proxy submitters. A normal arxiv.org account
+# cannot deposit through SWORD even with valid credentials; request access from
+# https://arxiv.org/support/general_help first. SWORD Basic auth expects the
+# arXiv username shown at https://arxiv.org/user/ (case-sensitive, and not
+# necessarily the account email), and each deposit must include a
+# corresponding-author email (--email or an `email:` metadata field).
+
 # Configure Zenodo access token / API key and sandbox mode
 preprint database set zenodo --token <zenodo_access_token> [--sandbox|--no-sandbox]
 # --api-key is accepted as an alias for --token
@@ -121,7 +129,7 @@ preprint paper send -d zenodo --from https://hexagonmath.org/abs/2612.00951 -p
 
 You can also supply credentials via environment variables:
 
-- **arXiv**: `ARXIV_PROFILE`, `ARXIV_ORCID`, `ARXIV_USER`, `ARXIV_PASS`, `ARXIV_TOKEN`
+- **arXiv**: `ARXIV_PROFILE`, `ARXIV_ORCID`, `ARXIV_USER`, `ARXIV_PASS`
 - **Zenodo**: `ZENODO_TOKEN` (or `ZENODO_API_KEY`), `ZENODO_ORCID`, `ZENODO_SANDBOX=1`
 - **Hexagon**: `HEXAGON_TOKEN`, `HEXAGON_PROFILE`, `HEXAGON_ORCID`, `HEXAGON_API_URL`, `HEXAGON_SANDBOX=1`
 - **HAL**: `HAL_PROFILE`, `HAL_ORCID`, `HAL_USER`, `HAL_PASS`, `HAL_TOKEN`
