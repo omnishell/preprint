@@ -715,7 +715,13 @@ EOF
             echo "$body"
         else
             [[ -n "$tmp_dir" ]] && rm -rf "$tmp_dir"
-            __log "HAL deposit failed (HTTP $http_code)." -t error -l preprint
+            if [[ "$http_code" == "403" ]] && grep -qi "Terms of Use" <<< "$body"; then
+                local cgu_url
+                cgu_url=$(grep -oE 'https?://[^"<>[:space:]]+/cgu' <<< "$body" | head -n 1)
+                __log "HAL rejected the deposit (HTTP 403): the account has not accepted the current Terms of Use. Log in to HAL, accept them at ${cgu_url:-https://hal.science/cgu}, and retry." -t error -l preprint
+            else
+                __log "HAL deposit failed (HTTP $http_code)." -t error -l preprint
+            fi
             echo "$body" >&2
             return 1
         fi
